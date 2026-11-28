@@ -27,7 +27,7 @@ Execute the plan task by task in warm context. Pick the next task, brief it, bui
 5. **Build** to the Acceptance and nothing more. If the work exposes a **new decision**, stop the loop and route it to `challenge-me`; never decide inside a task. A **new risk**: note it for `red-team-me` and continue.
 
 6. **Land.**
-   - **Done:** set `Status: done` and `Date done: <today>`. Write Evidence anchors (spec § TASKS) for the code that landed, and **resolve each one (`rg -l` / path check) before writing it**. An unresolved or prose anchor on a done task is an `audit-artifacts` Blocker and fakes drift. Explanation goes in Notes.
+   - **Done:** set `Status: done` and `Date done: <today>`. Write Evidence anchors (spec § TASKS) for the code that landed, and **resolve each one before writing it** with `python3 ~/.claude/skills/_shared/scripts/reconcile.py <scope-dir> --check '<anchor>'` (one `--check` per anchor; it applies reconcile's exact rules and says why a failing anchor fails). An unresolved or prose anchor on a done task is an `audit-artifacts` Blocker and fakes drift. Explanation goes in Notes.
    - **Can't land** (infeasible or redundant): set `Status: dropped`, `Date dropped: <today>`, and a Notes line saying why. Never leave a task stranded in `in_progress`.
    - Then run `python3 ~/.claude/skills/_shared/scripts/reindex.py <scope-dir> tasks`.
 

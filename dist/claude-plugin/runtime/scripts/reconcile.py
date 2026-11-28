@@ -16,22 +16,26 @@ The skill keeps the judgment layer on top: what to DO about an anomaly,
 and the quality smells in `reconcile_smells.py`. This script writes
 nothing — implementation status is never stored, it is derived on read.
 
-Anchors are resolved with ripgrep when available, falling back to a pure
-Python walk, so a missing `rg` degrades but never crashes.
+Anchors are resolved by one built-in engine (see `Resolver`) — no external
+search tool — so the answer never depends on what is installed.
 
 Usage:
     reconcile.py <scope-dir> [--root <repo-root>]
+    reconcile.py <scope-dir> --check '<anchor>' [--check '<anchor>' ...]
+                 [--root <repo-root>]
 
   <scope-dir>  docs root for the scope, e.g. `docs` or
                `docs/features/<feature>`.
   --root       repo root that Evidence paths are relative to (default: the
                current directory, which is where the skills are run from).
+  --check      resolve the given anchor(s) exactly as reconcile will, and
+               print why any fails — run before writing Evidence.
 
 Exit codes:
-  0  computed cleanly (no implementation drift)
+  0  computed cleanly (no implementation drift) / every --check resolves
   1  implementation drift — a `done` task's Evidence anchor no longer
      resolves in the tree (the decision is marked implemented but the code
-     says otherwise). CI-gateable.
+     says otherwise). CI-gateable. / some --check anchor does not resolve
   2  usage error
 """
 
@@ -45,6 +49,15 @@ import reindex  # same dir; reuses parse_record / record_files / PREFIX / ids_in
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__",
              "dist", "build", ".mypy_cache", ".pytest_cache"}
+
+# Planning records are where anchors are *authored*, so they can never be
+# the evidence for one: an unscoped `grep:foo` (or a `test:` id searched
+# across the tree) would otherwise find "foo" in the very Evidence line
+# that declares it, and could never drift. Every search below drops
+# matches inside the record directories of the project scope and of every
+# feature scope — unless the anchor itself is scoped into them, which is a
+# deliberate claim about a record and is honoured.
+RECORD_DIRS = ("decisions", "risks", "tasks", "retrospectives")
 
 
 # --------------------------------------------------------------------------
@@ -96,125 +109,325 @@ def extract_anchors(ev):
     return anchors.extract_anchor_texts(ev)
 
 
-def _search(pattern, root, scope):
-    """True if `pattern` (a regex) is found in any file under root, optionally
-    narrowed by `scope` (a directory, a glob, or a single file). ripgrep
-    first, Python fallback if rg is absent."""
-    if not pattern:
-        return False
-    args = ["rg", "-l", "--no-messages", "-e", pattern]
-    search_path = "."
-    if scope:
-        full = os.path.join(root, scope)
-        if os.path.isdir(full):
-            search_path = scope                       # within the directory
-        elif any(c in scope for c in "*?[]"):
-            args += ["-g", scope]                     # treat as a glob
-        else:
-            search_path = scope                       # a single file path
-    args.append(search_path)
+# One engine, one set of rules. Every check — the working tree, a git-pinned
+# commit, and `--check` before an anchor is written — selects files the
+# same way and matches with the same Python `re`, so an anchor resolves
+# identically on every machine (no optional external search tool with its
+# own ignore rules and regex dialect).
+#
+# Which files a search sees:
+#   * a single file the anchor names is always searched, wherever it lives;
+#   * otherwise the search starts at the named directory, at the literal
+#     prefix of a glob, or at the root, and every file below that point is
+#     a candidate EXCEPT: files under a SKIP_DIRS directory found below the
+#     start point; in the working tree of a git checkout, files git ignores;
+#     and planning records (RECORD_DIRS, see `record_exclusion`);
+#   * a binary file (NUL in its first 8000 bytes, git's rule) never matches.
+# Globs: `*` and `?` stay within one path segment, `**` crosses segments.
+# Matching is line by line, like grep.
+
+BINARY_SNIFF = 8000
+
+
+def _norm(path):
+    """Root-relative, forward-slash, no leading './' — the one path shape
+    every comparison below uses."""
+    p = path.replace(os.sep, "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def record_exclusion(scope, root):
+    """Compiled regex matching root-relative paths inside planning record
+    directories, derived from the scope being reconciled. A feature scope
+    (`<docs>/features/<f>`) excludes the whole docs tree it belongs to, so a
+    project record cannot witness a feature anchor or vice versa. None if
+    the scope is not under `root`."""
     try:
-        r = subprocess.run(args, cwd=root, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL)
-        return r.returncode == 0
-    except FileNotFoundError:
-        return _py_search(pattern, root, scope)
+        rel = _norm(os.path.relpath(os.path.abspath(scope),
+                                    os.path.abspath(root)))
+    except ValueError:
+        return None   # Windows: scope and root on different drives
+    if rel == ".." or rel.startswith("../"):
+        return None
+    parts = [] if rel in ("", ".") else rel.split("/")
+    if len(parts) >= 2 and parts[-2] == "features":
+        parts = parts[:-2]
+    prefix = re.escape("/".join(parts)) + "/" if parts else ""
+    dirs = "|".join(RECORD_DIRS)
+    return re.compile(rf"^{prefix}(?:features/[^/]+/)?(?:{dirs})/")
 
 
-def _py_search(pattern, root, scope):
-    try:
-        rx = re.compile(pattern)
-    except re.error:
-        rx = re.compile(re.escape(pattern))
-    import fnmatch
+def _filter_for(scope, exclude):
+    """The exclusion to apply for this anchor: none when the anchor is
+    deliberately scoped into a record directory."""
+    if exclude is None:
+        return None
+    if scope and exclude.match(_norm(scope).rstrip("/") + "/"):
+        return None
+    return exclude
 
-    def files():
-        base = root
-        if scope and os.path.isdir(os.path.join(root, scope)):
-            base = os.path.join(root, scope)
-        for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
-            for name in filenames:
-                full = os.path.join(dirpath, name)
-                # forward slashes so "/"-authored globs and paths match on Windows
-                rel = os.path.relpath(full, root).replace(os.sep, "/")
-                if scope and not os.path.isdir(os.path.join(root, scope)):
-                    if any(c in scope for c in "*?[]"):
-                        if not fnmatch.fnmatch(rel, scope):
-                            continue
-                    elif rel != scope:
-                        continue
-                yield full
 
-    for full in files():
-        try:
-            with open(full, encoding="utf-8", errors="ignore") as fh:
-                if rx.search(fh.read()):
-                    return True
-        except OSError:
+def _is_glob(s):
+    return any(c in s for c in "*?[")
+
+
+def glob_regex(glob):
+    """Translate a path glob to an anchored regex: `**/` = zero or more
+    directories, `**` = anything, `*` / `?` = within one segment,
+    `[...]` = a character class (`[!...]` negates)."""
+    out, i = [], 0
+    while i < len(glob):
+        if glob.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
             continue
-    return False
+        if glob.startswith("**", i):
+            out.append(".*")
+            i += 2
+            continue
+        c = glob[i]
+        if c == "*":
+            out.append("[^/]*")
+        elif c == "?":
+            out.append("[^/]")
+        elif c == "[" and glob.find("]", i + 2) != -1:
+            j = glob.find("]", i + 2)
+            body = glob[i + 1:j]
+            if body.startswith("!"):
+                body = "^" + body[1:]
+            out.append("[" + body.replace("\\", "\\\\") + "]")
+            i = j + 1
+            continue
+        else:
+            out.append(re.escape(c))
+        i += 1
+    return re.compile("^" + "".join(out) + "$")
 
 
-def _git_ok(args, root):
-    """True if `git <args>` exits 0 in `root`; False on any failure,
-    including git being absent."""
-    try:
-        r = subprocess.run(["git", *args], cwd=root,
-                           stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL)
-        return r.returncode == 0
-    except FileNotFoundError:
+def _glob_base(glob):
+    """The literal directory prefix of a glob — where its search starts."""
+    base = []
+    for seg in glob.split("/")[:-1]:
+        if _is_glob(seg):
+            break
+        base.append(seg)
+    return "/".join(base)
+
+
+def _matches(rx, data):
+    """True if any line of `data` (bytes) matches; binary never matches."""
+    if b"\0" in data[:BINARY_SNIFF]:
         return False
+    text = data.decode("utf-8", errors="replace")
+    return any(rx.search(line.rstrip("\r")) for line in text.split("\n"))
 
 
-def _resolve_pinned(sha, kind, parts, root):
-    """Resolve a git:-pinned anchor at the named commit (D-025): the
-    evidenced fact was abolished from the working tree, so presence is
-    checked via git cat-file / git grep against `sha` instead."""
-    if kind == "file":
-        return _git_ok(["cat-file", "-e", f"{sha}:{parts['path']}"], root)
-    if kind == "grep":
-        args = ["grep", "-I", "-l", "-E", parts["pattern"], sha]
-        if parts.get("scope"):
-            args += ["--", parts["scope"]]
-        return _git_ok(args, root)
-    if kind == "symbol":
-        return _git_ok(["grep", "-I", "-l", "-E", parts["pattern"], sha,
-                        "--", parts["path"]], root)
-    if kind == "test":
-        t = parts["target"]
-        if _git_ok(["cat-file", "-e", f"{sha}:{t}"], root):
-            return True
-        return _git_ok(["grep", "-I", "-l", "-F", t, sha], root)
-    return False
+class Resolver:
+    """Resolves Evidence anchors under the rules above. Holds per-run caches
+    (file listings, pinned commits) so repeated unscoped searches are cheap.
+    `exclude` is the record exclusion from `record_exclusion`."""
+
+    def __init__(self, root, exclude=None):
+        self.root = root
+        self.exclude = exclude
+        self._tree_cache = {}
+        self._commit_cache = {}
+
+    # -- git plumbing -------------------------------------------------------
+
+    def _git(self, *args, input=None):
+        try:
+            r = subprocess.run(["git", "--literal-pathspecs", *args],
+                               cwd=self.root, input=input,
+                               stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL)
+        except (FileNotFoundError, OSError):
+            return None
+        return r.stdout if r.returncode == 0 else None
+
+    # -- file sources -------------------------------------------------------
+
+    def _tree_listing(self, base):
+        """Root-relative files under `base` in the working tree: git's view
+        (tracked + untracked-not-ignored) in a git checkout, else a walk."""
+        if base in self._tree_cache:
+            return self._tree_cache[base]
+        out = self._git("ls-files", "-z", "--cached", "--others",
+                        "--exclude-standard", *(["--", base] if base else []))
+        if out is not None:
+            paths = sorted({p for p in out.decode("utf-8", "replace").split("\0")
+                            if p and os.path.isfile(os.path.join(self.root, p))})
+        else:
+            paths = []
+            start = os.path.join(self.root, base) if base else self.root
+            for dirpath, dirnames, filenames in os.walk(start):
+                dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+                for name in filenames:
+                    paths.append(_norm(os.path.relpath(
+                        os.path.join(dirpath, name), self.root)))
+            paths.sort()
+        self._tree_cache[base] = paths
+        return paths
+
+    def _commit(self, sha):
+        """(listing, reader) for a commit, or None if it does not exist."""
+        if sha in self._commit_cache:
+            return self._commit_cache[sha]
+        result = None
+        if self._git("rev-parse", "--verify", "--quiet",
+                     f"{sha}^{{commit}}") is not None:
+            out = self._git("ls-tree", "-r", "-z", "--name-only", sha)
+            if out is not None:
+                listing = [p for p in out.decode("utf-8", "replace").split("\0")
+                           if p]
+                result = (listing, set(listing))
+        self._commit_cache[sha] = result
+        return result
+
+    def _read_blobs(self, sha, paths):
+        """Yield (path, bytes) for each path at `sha` through one
+        `git cat-file --batch` process."""
+        if not paths:
+            return
+        try:
+            p = subprocess.Popen(["git", "cat-file", "--batch"], cwd=self.root,
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL)
+        except (FileNotFoundError, OSError):
+            return
+        try:
+            for path in paths:
+                p.stdin.write(f"{sha}:{path}\n".encode("utf-8"))
+                p.stdin.flush()
+                header = p.stdout.readline().split()
+                if len(header) != 3:
+                    continue           # "<obj> missing"
+                size = int(header[2])
+                data = p.stdout.read(size)
+                p.stdout.read(1)       # trailing newline
+                if header[1] == b"blob":
+                    yield path, data
+        finally:
+            p.stdin.close()
+            p.stdout.close()
+            p.wait()
+
+    # -- candidate selection (shared by tree and commit) --------------------
+
+    def _candidates(self, scope, listing, is_file):
+        """Root-relative candidate files for `scope`, or (None, reason)."""
+        s = _norm(scope).rstrip("/") if scope else ""
+        exclude = _filter_for(s, self.exclude)
+        if s and not _is_glob(s) and is_file(s):
+            return ([] if exclude and exclude.match(s) else [s]), None
+        if s and _is_glob(s):
+            base, grx = _glob_base(s), glob_regex(s)
+        else:
+            base, grx = s, None
+        prefix = base + "/" if base else ""
+        out = []
+        for p in listing(base):
+            if prefix and not p.startswith(prefix):
+                continue
+            if any(d in SKIP_DIRS for d in p[len(prefix):].split("/")[:-1]):
+                continue
+            if exclude and exclude.match(p):
+                continue
+            if grx and not grx.match(p):
+                continue
+            out.append(p)
+        if s and not out:
+            if grx:
+                return None, f"no file matches glob {s!r}"
+            if not any(p.startswith(prefix) for p in listing(base)):
+                hint = ""
+                if "/" not in s and "." not in s:
+                    hint = (f"; if ' in {s}' is part of the searched text, "
+                            f"write the space after 'in' as '\\ '")
+                return None, f"path not found: {s!r}{hint}"
+        return out, None
+
+    # -- searches -----------------------------------------------------------
+
+    def _search_tree(self, rx, scope):
+        files, why = self._candidates(
+            scope, self._tree_listing,
+            lambda s: os.path.isfile(os.path.join(self.root, s)))
+        if files is None:
+            return False, why
+        for rel in files:
+            try:
+                with open(os.path.join(self.root, rel), "rb") as fh:
+                    if _matches(rx, fh.read()):
+                        return True, None
+            except OSError:
+                continue
+        return False, "pattern not found"
+
+    def _search_commit(self, sha, rx, scope):
+        commit = self._commit(sha)
+        if commit is None:
+            return False, f"commit {sha} not found (or git unavailable)"
+        listing, members = commit
+        files, why = self._candidates(scope, lambda _b: listing,
+                                      lambda s: s in members)
+        if files is None:
+            return False, f"{why} at {sha}"
+        for _path, data in self._read_blobs(sha, files):
+            if _matches(rx, data):
+                return True, None
+        return False, f"pattern not found at {sha}"
+
+    def resolve(self, anchor):
+        """(resolved, reason). `reason` says why an anchor failed."""
+        kind, parts, err = anchors.parse_anchor(anchor)
+        if err:
+            return False, f"malformed: {err}"
+        sha = None
+        if kind == "git":
+            sha, kind, parts = parts["sha"], parts["kind"], parts["parts"]
+            if self._commit(sha) is None:
+                return False, f"commit {sha} not found (or git unavailable)"
+
+        def search(pattern, scope):
+            rx = re.compile(pattern)   # validated by parse_anchor
+            if sha:
+                return self._search_commit(sha, rx, scope)
+            return self._search_tree(rx, scope)
+
+        def exists(path):
+            p = _norm(path).rstrip("/")
+            if sha:
+                listing, members = self._commit(sha)
+                return p in members or any(m.startswith(p + "/")
+                                           for m in listing)
+            return os.path.exists(os.path.join(self.root, p))
+
+        if kind == "file":
+            return (True, None) if exists(parts["path"]) else \
+                (False, f"path not found: {parts['path']!r}")
+        if kind == "grep":
+            return search(parts["pattern"], parts.get("scope"))
+        if kind == "symbol":
+            if not exists(parts["path"]):
+                return False, f"path not found: {parts['path']!r}"
+            return search(parts["pattern"], parts["path"])
+        if kind == "test":
+            t = parts["target"]
+            if exists(t):
+                return True, None
+            ok, _why = search(re.escape(t), None)
+            return (True, None) if ok else \
+                (False, f"no test file or test id {t!r} found")
+        return False, "unknown anchor kind"
 
 
-def resolve_anchor(anchor, root):
-    """True if the anchor's target is present in the tree (presence, not
-    passing — matches reconcile-status's read-only resolution). `git:`
-    pins resolve against their named commit, not the working tree."""
-    kind, parts, err = anchors.parse_anchor(anchor)
-    if err:
-        return False
-    if kind == "git":
-        return _resolve_pinned(parts["sha"], parts["kind"], parts["parts"],
-                               root)
-    if kind == "file":
-        return os.path.exists(os.path.join(root, parts["path"]))
-    if kind == "grep":
-        return _search(parts["pattern"], root, parts.get("scope"))
-    if kind == "symbol":
-        path = parts["path"]
-        if not os.path.exists(os.path.join(root, path)):
-            return False
-        return _search(parts["pattern"], root, path)
-    if kind == "test":
-        t = parts["target"]
-        if os.path.exists(os.path.join(root, t)):
-            return True
-        return _search(re.escape(t), root, None)
-    return False
+def resolve_anchor(anchor, root, exclude=None):
+    """True if the anchor's target is present (presence, not passing).
+    `git:` pins resolve against their named commit, not the working tree."""
+    return Resolver(root, exclude).resolve(anchor)[0]
 
 
 # --------------------------------------------------------------------------
@@ -248,6 +461,7 @@ def derive(scope, root):
     # resolve every done task's anchors once (dedup), record failures
     drift = {}         # tid -> [failed anchors]
     no_anchor = set()  # done tasks with no Evidence anchor at all
+    resolver = Resolver(root, record_exclusion(scope, root))
     for tid, (_t, fields, _a) in tasks.items():
         if fields.get("Status", "").strip() != "done":
             continue
@@ -255,7 +469,11 @@ def derive(scope, root):
         if not found:
             no_anchor.add(tid)
             continue
-        failed = [a for a in found if not resolve_anchor(a, root)]
+        failed = []
+        for a in found:
+            ok, why = resolver.resolve(a)
+            if not ok:
+                failed.append(f"{a} [{why}]")
         if failed:
             drift[tid] = failed
 
@@ -305,20 +523,49 @@ def settle_check(did, views, risks, tasks, drift, no_anchor):
     return True, max(dates) if all(dates) else None
 
 
+def check_anchors(scope, root, checks):
+    """`--check` mode: resolve each anchor exactly as derive() would."""
+    resolver = Resolver(root, record_exclusion(scope, root))
+    bad = 0
+    for a in checks:
+        for text in anchors.extract_anchor_texts(a) or [a]:
+            ok, why = resolver.resolve(text)
+            if ok:
+                print(f"ok: {text}")
+            else:
+                bad += 1
+                print(f"does not resolve: {text} [{why}]")
+    return 1 if bad else 0
+
+
 def main(argv):
-    args = [a for a in argv[1:] if not a.startswith("--")]
-    root = "."
-    for i, a in enumerate(argv):
-        if a == "--root" and i + 1 < len(argv):
-            root = argv[i + 1]
-    if not args:
-        print("usage: reconcile.py <scope-dir> [--root <repo-root>]",
-              file=sys.stderr)
+    args, checks, root = [], [], "."
+    rest = iter(argv[1:])
+    for a in rest:
+        if a in ("--root", "--check"):
+            value = next(rest, None)
+            if value is None:
+                print(f"reconcile.py: {a} needs a value", file=sys.stderr)
+                return 2
+            if a == "--root":
+                root = value
+            else:
+                checks.append(value)
+        elif not a.startswith("--"):
+            args.append(a)
+    if len(args) != 1:
+        if len(args) > 1:
+            print(f"reconcile.py: unexpected argument(s) {args[1:]} — "
+                  f"pass each anchor as its own --check", file=sys.stderr)
+        print("usage: reconcile.py <scope-dir> [--root <repo-root>] "
+              "[--check '<anchor>' ...]", file=sys.stderr)
         return 2
     scope = os.path.expanduser(args[0])
     if not os.path.isdir(scope):
         print(f"reconcile.py: no such scope dir: {scope}", file=sys.stderr)
         return 2
+    if checks:
+        return check_anchors(scope, root, checks)
 
     decs, risks, tasks, drift, no_anchor, views = derive(scope, root)
 

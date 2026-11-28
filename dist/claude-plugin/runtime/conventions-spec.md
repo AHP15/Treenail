@@ -263,20 +263,43 @@ follow the header, in order:
   task landed in the tree. Each anchor is one of:
   - `file:<path>` — the path exists (relative to repo root)
   - `grep:<regex>[ in <pathglob>]` — the pattern is found (optionally
-    scoped to a path glob)
+    scoped to a file, directory, or path glob; write a path containing
+    spaces in double quotes: `in "my dir/f.md"`)
   - `symbol:<path>:<regex>` — the pattern is found within that file
   - `test:<id-or-path>` — a test file/name expected to exist
   - `git:<short-sha>:<anchor>` — a history pin: one of the four forms
-    above, resolved at the named commit (via `git show`/`git grep`)
-    instead of the working tree. Used only when the evidenced fact has
+    above, resolved at the named commit instead of the working tree,
+    under exactly the same rules. Used only when the evidenced fact has
     been abolished from the tree — see anchor maintenance under Update
     rules.
+  The scope of a `grep:` is the text after its **last** ` in `. To search
+  text that itself ends in "in <word>", write the space after `in` as `\ `
+  (a literal space): `grep:logged in\ user`.
   Every anchor must have a non-empty target. `symbol:` always requires
   both a path and a regex; use `file:` only when existence of the file is
-  the evidence.
+  the evidence. Put each anchor in its own backtick span, comma-separated
+  (`` `grep:x in a.py`, `file:b.md` ``); a span holding several anchors is
+  malformed, because it would resolve as one pattern that only the record
+  itself contains.
   Anchors assert *presence*, not passing — they are cheap, greppable
   proof that the code referenced by a `done` task is actually there.
   `reconcile-status` resolves them read-only; it does not run tests.
+  Resolution rules — one engine, the same on every machine and for pinned
+  commits (`reconcile.py <scope-dir> --check '<anchor>'` applies them to an
+  anchor before it is written):
+  - `<regex>` is a Python `re` pattern, matched line by line; an invalid
+    pattern is malformed (never searched as plain text).
+  - A path the anchor names is always searched. Otherwise the search starts
+    at the named directory, at a glob's literal prefix, or at the root, and
+    skips: generated/vendored directories found below that point (`dist/`,
+    `build/`, `node_modules/`, …); in a git checkout, files git ignores;
+    and binary files. Hidden files are searched.
+  - Globs: `*` and `?` match within one path segment, `**` across
+    segments, `[...]` a character class.
+  - Searches never count a match inside the planning records themselves
+    (`decisions/`, `risks/`, `tasks/`, `retrospectives/` of any scope), so
+    a record cannot witness its own anchor — unless the anchor is
+    explicitly scoped into those directories.
   Prefer the most specific anchor the Acceptance supports: a `symbol:` /
   `grep:` / `test:` that names the behavior beats a bare `file:`, because a
   bare `file:` keeps resolving as long as the file exists at all — it cannot
