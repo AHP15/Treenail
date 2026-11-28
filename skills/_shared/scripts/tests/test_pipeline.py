@@ -408,6 +408,54 @@ class TestAudit(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("hex commit sha", out)
 
+    def test_several_anchors_in_one_span_is_blocker(self):
+        for ev in ("grep:x in a.md; file:LICENSE",
+                   "`grep:x in a.py ; symbol:b.py:def y`",
+                   "`file:a.md, test:cli/test/x.mjs`"):
+            write(f"{self.docs}/tasks/T-020.md", f"""
+                ## T-020: Packed evidence
+                - **Status**: done
+                - **Size**: S
+                - **Implements**: D-001
+                - **Acceptance**: x.
+                - **Evidence**: {ev}
+                - **Date done**: 2025-01-01
+            """)
+            run("reindex.py", self.docs, "tasks")
+            rc, out, _ = run("audit.py", self.docs)
+            self.assertEqual(rc, 1, ev)
+            self.assertIn("several anchors in one span", out)
+
+    def test_commas_inside_one_anchor_are_fine(self):
+        write(f"{self.docs}/tasks/T-021.md", """
+            ## T-021: Comma in a pattern
+            - **Status**: done
+            - **Size**: S
+            - **Implements**: D-001
+            - **Acceptance**: x.
+            - **Evidence**: `grep:Claude Code, Codex CLI, and opencode in README.md`, `file:LICENSE`
+            - **Date done**: 2025-01-01
+        """)
+        run("reindex.py", self.docs, "tasks")
+        rc, out, _ = run("audit.py", self.docs)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("several anchors", out)
+
+    def test_invalid_regex_anchor_is_blocker(self):
+        write(f"{self.docs}/tasks/T-022.md", """
+            ## T-022: Unbalanced paren
+            - **Status**: done
+            - **Size**: S
+            - **Implements**: D-001
+            - **Acceptance**: x.
+            - **Evidence**: `grep:foo( in src/p.txt`
+            - **Date done**: 2025-01-01
+        """)
+        run("reindex.py", self.docs, "tasks")
+        rc, out, _ = run("audit.py", self.docs)
+        self.assertEqual(rc, 1)
+        self.assertIn("not a valid regex", out)
+
     def test_fix_risk_missing_decision_is_blocker(self):
         write(f"{self.docs}/risks/R-003.md", """
             ## R-003: Fixed by missing decision
@@ -1011,6 +1059,283 @@ class TestReconcile(unittest.TestCase):
         self.assertIn("(verified)", out)
         self.assertEqual(rc, 0)
 
+
+    # -- shared helpers for the anchor-engine tests -----------------------
+
+    def _done(self, docs, evidence, tid="T-001"):
+        write(f"{docs}/tasks/{tid}.md", f"""
+            ## {tid}: anchor probe
+            - **Status**: done
+            - **Size**: S
+            - **Implements**: D-001
+            - **Acceptance**: x.
+            - **Evidence**: {evidence}
+            - **Date done**: 2025-02-01
+        """)
+
+    def _git(self, root, *args):
+        subprocess.run(["git", "-C", root, "-c", "user.email=t@test",
+                        "-c", "user.name=t", "-c", "commit.gpgsign=false",
+                        *args], check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+
+    def _head(self, root):
+        return subprocess.run(["git", "-C", root, "rev-parse", "--short",
+                               "HEAD"], capture_output=True,
+                              encoding="utf-8").stdout.strip()
+
+    # -- a record can never witness its own anchor ------------------------
+
+    def test_unscoped_grep_cannot_match_its_own_record(self):
+        # The only file containing the text is the task that declares it.
+        root, docs = self._root()
+        self._dec(docs, "D-001", "ghost")
+        self._done(docs, "`grep:ghost_feature_xyz`")
+        run("reindex.py", docs)
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertIn("IMPLEMENTATION DRIFT: T-001", out)
+        self.assertEqual(rc, 1)
+
+    def test_test_id_cannot_match_its_own_record(self):
+        root, docs = self._root()
+        self._dec(docs, "D-001", "ghost test")
+        self._done(docs, "`test:ghost_suite_xyz`")
+        run("reindex.py", docs)
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertIn("IMPLEMENTATION DRIFT: T-001", out)
+        self.assertEqual(rc, 1)
+
+    def test_other_records_and_retrospectives_do_not_witness(self):
+        # Neither a sibling record nor a retrospective quoting the text
+        # counts; real code elsewhere still does.
+        root, docs = self._root()
+        self._dec(docs, "D-001", "ghost")
+        self._done(docs, "`grep:ghost_feature_xyz`")
+        write(f"{docs}/retrospectives/2025-03-01.md",
+              "## Retrospective\n- quoted: ghost_feature_xyz\n")
+        run("reindex.py", docs)
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertEqual(rc, 1)
+        write(os.path.join(root, "src/ghost.py"), "ghost_feature_xyz = 1\n")
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertIn("D-001: implemented  (verified)", out)
+        self.assertEqual(rc, 0)
+
+    def test_feature_scope_excludes_project_records_too(self):
+        root, _docs = self._root()
+        project = os.path.join(root, "docs")
+        feature = os.path.join(project, "features", "web")
+        self._dec(feature, "D-001", "ghost")
+        self._done(feature, "`grep:ghost_feature_xyz`")
+        write(f"{project}/tasks/T-900.md", "## T-900: mentions ghost_feature_xyz\n")
+        run("reindex.py", feature)
+        rc, out, _ = run("reconcile.py", feature, "--root", root)
+        self.assertIn("IMPLEMENTATION DRIFT: T-001", out)
+        self.assertEqual(rc, 1)
+
+    def test_anchor_scoped_into_records_is_honoured(self):
+        # An explicit claim about a record (scoped into docs/) still resolves.
+        root, docs = self._root()
+        self._dec(docs, "D-001", "record claim")
+        self._done(docs, "`grep:Implements in docs/decisions`")
+        run("reindex.py", docs)
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertEqual(rc, 1)  # D-001.md has no "Implements" line
+        self._done(docs, "`grep:Rationale in docs/decisions`")
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertIn("(verified)", out)
+        self.assertEqual(rc, 0)
+
+    def test_resolver_excludes_records(self):
+        import reconcile
+        root, docs = self._root()
+        self._done(docs, "`grep:ghost_feature_xyz`")
+        exclude = reconcile.record_exclusion(docs, root)
+        r = lambda a: reconcile.resolve_anchor(a, root, exclude)
+        self.assertFalse(r("grep:ghost_feature_xyz"))
+        self.assertTrue(r("grep:rotateRefreshToken"))
+        self.assertTrue(r("grep:ghost_feature_xyz in docs/tasks"))
+
+    def test_pinned_anchor_cannot_match_record_committed_at_sha(self):
+        root, docs, _sha = self._pinned_root()
+        self._dec(docs, "D-001", "pinned ghost")
+        self._done(docs, "`grep:ghost_feature_xyz`")
+        self._git(root, "add", "docs")
+        self._git(root, "commit", "-qm", "records")
+        rsha = self._head(root)
+        self._done(docs, f"`git:{rsha}:grep:ghost_feature_xyz`")
+        run("reindex.py", docs)
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertIn("IMPLEMENTATION DRIFT: T-001", out)
+        self.assertEqual(rc, 1)
+
+    def test_packed_anchors_in_one_span_are_drift(self):
+        root, docs = self._root()
+        self._dec(docs, "D-001", "packed")
+        self._done(docs, "grep:rotateRefreshToken in src/auth; file:src/auth/refresh.ts")
+        run("reindex.py", docs)
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertIn("IMPLEMENTATION DRIFT: T-001", out)
+        self.assertEqual(rc, 1)
+        self._done(docs, "`grep:rotateRefreshToken in src/auth`, "
+                         "`file:src/auth/refresh.ts`")
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertIn("(verified)", out)
+        self.assertEqual(rc, 0)
+
+    # -- one engine, one rule set (no external search tool) ---------------
+
+    def test_named_path_inside_skipped_dir_is_searched(self):
+        # SKIP_DIRS (dist/, build/, ...) prunes only below the start point;
+        # a file, directory, or glob prefix the anchor names is searched.
+        import reconcile
+        root, _docs = self._root()
+        write(os.path.join(root, "dist/opencode/challenge-me/SKILL.md"),
+              "Hard rule — rationale first.\n")
+        f = "dist/opencode/challenge-me/SKILL.md"
+        r = lambda a: reconcile.resolve_anchor(a, root)
+        self.assertTrue(r(f"grep:Hard rule in {f}"))
+        self.assertTrue(r(f"grep:Hard rule in ./{f}"))
+        self.assertTrue(r("grep:Hard rule in dist/opencode"))
+        self.assertTrue(r("grep:Hard rule in dist/**/*.md"))
+        self.assertFalse(r(f"grep:Hard rule in {f}.missing"))
+        # Unscoped searches still skip generated output.
+        self.assertFalse(r("grep:Hard rule"))
+
+    def test_dist_anchor_verified_without_ripgrep(self):
+        # Nothing external is needed: same verdict with an empty PATH.
+        root, docs = self._root()
+        write(os.path.join(root, "dist/opencode/challenge-me/SKILL.md"),
+              "Hard rule — rationale first.\n")
+        self._dec(docs, "D-001", "dist evidence")
+        self._done(docs, "`grep:Hard rule — rationale first in "
+                         "dist/opencode/challenge-me/SKILL.md`")
+        run("reindex.py", docs)
+        # The script is launched by absolute path (PY), so PATH needs
+        # nothing on it.
+        env = dict(os.environ, PATH=os.path.join(root, "no-such-bin"))
+        rc, out, _ = run("reconcile.py", docs, "--root", root, env=env)
+        self.assertIn("D-001: implemented  (verified)", out)
+        self.assertEqual(rc, 0)
+
+    def test_file_selection_rules(self):
+        import reconcile
+        root, _docs = self._root()
+        write(f"{root}/.github/ci.yml", "only_in_hidden\n")
+        write(f"{root}/src/a/b.py", "nested_marker\n")
+        r = lambda a: reconcile.resolve_anchor(a, root)
+        self.assertTrue(r("grep:only_in_hidden"))      # hidden files count
+        self.assertFalse(r("grep:nested_marker in src/*.py"))  # * = one segment
+        self.assertTrue(r("grep:nested_marker in src/**/*.py"))
+        self.assertTrue(r("grep:nested_marker in src/*/b.py"))
+        self.assertTrue(r("grep:nested_marker in src/a/?.py"))
+        self.assertTrue(r("grep:nested_marker in src/a/[ab].py"))
+        self.assertFalse(r("grep:nested_marker in src/a/[!b].py"))
+
+    def test_git_ignored_files_are_not_searched(self):
+        import reconcile
+        root, _docs = self._root()
+        write(f"{root}/.gitignore", "gen/\n")
+        write(f"{root}/gen/out.txt", "only_in_ignored\n")
+        self._git(root, "init", "-q")
+        self._git(root, "add", ".gitignore", "src")
+        self._git(root, "commit", "-qm", "x")
+        write(f"{root}/new.txt", "only_untracked\n")
+        r = lambda a: reconcile.resolve_anchor(a, root)
+        self.assertFalse(r("grep:only_in_ignored"))
+        self.assertTrue(r("grep:only_in_ignored in gen/out.txt"))  # named file
+        self.assertTrue(r("grep:only_untracked"))  # in-flight work counts
+        self.assertTrue(r("grep:rotateRefreshToken"))
+
+    def test_matching_is_line_by_line_python_regex(self):
+        import reconcile
+        root, _docs = self._root()
+        write(f"{root}/src/v.txt", "version 42 here\nfoo\nbar\n")
+        with open(f"{root}/src/blob.bin", "wb") as fh:
+            fh.write(b"\0binary_marker\n")
+        r = lambda a: reconcile.resolve_anchor(a, root)
+        self.assertTrue(r("grep:version (?=42) in src/v.txt"))  # Python syntax
+        self.assertTrue(r(r"grep:^foo$ in src/v.txt"))          # line anchors
+        self.assertFalse(r(r"grep:foo\s+bar in src/v.txt"))     # no cross-line
+        self.assertFalse(r("grep:binary_marker"))               # binary skipped
+
+    def test_invalid_regex_is_malformed_not_literal(self):
+        root, docs = self._root()
+        self._dec(docs, "D-001", "bad regex")
+        write(f"{root}/src/p.txt", "call foo(\n")
+        self._done(docs, "`grep:foo( in src/p.txt`")
+        run("reindex.py", docs)
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertIn("not a valid regex", out)
+        self.assertEqual(rc, 1)
+        self._done(docs, r"`grep:foo\( in src/p.txt`")
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertEqual(rc, 0, out)
+
+    # -- pinned anchors use the same engine at the commit -----------------
+
+    def test_pinned_search_uses_the_same_engine(self):
+        import reconcile
+        root, _docs = self._root()
+        write(f"{root}/src/v.txt", "version 42 here\n-dash-start\n")
+        write(f"{root}/dist/gen.txt", "generated_only\n")
+        self._git(root, "init", "-q")
+        self._git(root, "add", "src", "dist")
+        self._git(root, "commit", "-qm", "x")
+        sha = self._head(root)
+        os.remove(f"{root}/src/v.txt")
+        r = lambda a: reconcile.resolve_anchor(a, root)
+        self.assertTrue(r(rf"git:{sha}:grep:version \d+ in src/v.txt"))
+        self.assertTrue(r(f"git:{sha}:grep:-dash-start in src/v.txt"))
+        self.assertTrue(r(f"git:{sha}:grep:version (?=42) in src"))
+        self.assertTrue(r(f"git:{sha}:grep:version in src/*.txt"))
+        self.assertTrue(r(f"git:{sha}:symbol:src/v.txt:^-dash"))
+        self.assertFalse(r(f"git:{sha}:grep:generated_only"))   # SKIP_DIRS
+        self.assertTrue(r(f"git:{sha}:grep:generated_only in dist/gen.txt"))
+        self.assertFalse(r("grep:version in src"))              # gone from tree
+        self.assertFalse(r("git:0000000:file:src/v.txt"))       # unknown commit
+
+    # -- scope grammar and failure reasons --------------------------------
+
+    def test_scope_grammar(self):
+        import anchors
+        import reconcile
+        root, _docs = self._root()
+        write(f"{root}/notes/my dir/f.md", "logged in user\n")
+        r = lambda a: reconcile.resolve_anchor(a, root)
+        self.assertTrue(r('grep:logged in user in "notes/my dir/f.md"'))
+        self.assertTrue(r(r"grep:logged in\ user"))
+        self.assertFalse(r("grep:logged in user"))  # last " in user" = scope
+        _k, parts, err = anchors.parse_anchor(r"grep:logged in\ user")
+        self.assertIsNone(err)
+        self.assertIsNone(parts["scope"])
+
+    def test_drift_line_names_the_reason(self):
+        root, docs = self._root()
+        self._dec(docs, "D-001", "reason")
+        self._done(docs, "`grep:logged in user`")
+        run("reindex.py", docs)
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertEqual(rc, 1)
+        self.assertIn("path not found: 'user'", out)
+        self.assertIn("write the space after 'in' as '\\ '", out)
+
+    def test_check_mode(self):
+        root, docs = self._root()
+        self._dec(docs, "D-001", "x")
+        rc, out, _ = run("reconcile.py", docs, "--root", root, "--check",
+                         "`symbol:src/auth/refresh.ts:rotateRefreshToken`")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ok: symbol:", out)
+        rc, out, _ = run("reconcile.py", docs, "--root", root,
+                         "--check", "grep:nope_xyz in src",
+                         "--check", "file:LICENSE")
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.count("does not resolve"), 2)
+        rc, _out, err = run("reconcile.py", docs, "--root", root,
+                            "--check", "grep:a", "grep:b")
+        self.assertEqual(rc, 2)
+        self.assertIn("its own --check", err)
 
 class TestBootstrap(unittest.TestCase):
     def test_fresh_feature_scope_bootstraps_project_root(self):

@@ -48,7 +48,7 @@ In brownfield the most certain artifact is shipped code, and code is task-shaped
     - `Status: done`; `Date done:` the **git landing date**;
     - `Size:` the capability's rough magnitude; `Implements: D-NNN`;
     - Acceptance checkable against the current tree; `Notes:` "brownfield-observed at extraction".
-    - **Evidence:** anchor the decision's *invariant* as a behavior-naming `grep:<term> in <dir>/`, not an incidental exact symbol, so a faithful refactor doesn't cause false drift. Verify that every anchor resolves (`rg -l` / path check) before writing it. Explanation goes in Notes, never in Evidence.
+    - **Evidence:** anchor the decision's *invariant* as a behavior-naming `grep:<term> in <dir>/`, not an incidental exact symbol, so a faithful refactor doesn't cause false drift. Verify that every anchor resolves with `python3 ~/.treenail/scripts/reconcile.py <scope-dir> --check '<anchor>'` (one `--check` per anchor) before writing it. Explanation goes in Notes, never in Evidence.
     - Orphans get no task.
 
 11. **Mint risks.** `python3 ~/.treenail/scripts/mint_id.py <scope-dir>/risks R`, body per spec § RISKS: Severity and Likelihood from step 6, `Disposition: pending` with Date/rationale/Action empty, and `Related decisions` where one applies.
