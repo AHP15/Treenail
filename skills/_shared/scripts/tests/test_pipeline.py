@@ -1146,6 +1146,16 @@ class TestReconcile(unittest.TestCase):
         self.assertIn("(verified)", out)
         self.assertEqual(rc, 0)
 
+    def test_record_exclusion_survives_scope_on_another_drive(self):
+        # Windows relpath raises ValueError across drives (CI checks out on
+        # D:, temp dirs live on C:); that must mean "no exclusion", not a
+        # crash of every script that calls derive().
+        import reconcile
+        from unittest import mock
+        with mock.patch.object(reconcile.os.path, "relpath",
+                               side_effect=ValueError("different drives")):
+            self.assertIsNone(reconcile.record_exclusion("C:/t/docs", "D:/repo"))
+
     def test_resolver_excludes_records(self):
         import reconcile
         root, docs = self._root()

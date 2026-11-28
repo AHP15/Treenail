@@ -144,7 +144,11 @@ def record_exclusion(scope, root):
     (`<docs>/features/<f>`) excludes the whole docs tree it belongs to, so a
     project record cannot witness a feature anchor or vice versa. None if
     the scope is not under `root`."""
-    rel = _norm(os.path.relpath(os.path.abspath(scope), os.path.abspath(root)))
+    try:
+        rel = _norm(os.path.relpath(os.path.abspath(scope),
+                                    os.path.abspath(root)))
+    except ValueError:
+        return None   # Windows: scope and root on different drives
     if rel == ".." or rel.startswith("../"):
         return None
     parts = [] if rel in ("", ".") else rel.split("/")
