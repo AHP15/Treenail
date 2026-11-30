@@ -18,8 +18,10 @@ import sys
 # The record schema this runtime speaks. Bump on any breaking spec change and
 # add the old value's migration story; every value we can still parse stays in
 # SUPPORTED.
-SPEC_VERSION = "1"
-SUPPORTED = {"1"}
+# v1 -> v2 is additive (optional, unprojected behavior-detail fields), so a
+# v1 project parses unchanged; the version only gates v2 audit warnings.
+SPEC_VERSION = "2"
+SUPPORTED = {"1", "2"}
 MARKER = ".treenail-version"
 
 
@@ -44,16 +46,22 @@ def _marker_path(scope_dir):
     return None
 
 
+def read_spec_version(scope_dir):
+    """The spec version a scope is stamped with, or None when unmarked."""
+    marker = _marker_path(scope_dir) if scope_dir else None
+    if marker is None:
+        return None
+    with open(marker, encoding="utf-8") as fh:
+        return fh.read().strip()
+
+
 def check_spec_version(scope_dir):
     """Refuse loudly if the scope carries a spec-version marker this runtime
     does not support. No-op when scope_dir is None or unmarked."""
-    if not scope_dir:
+    found = read_spec_version(scope_dir)
+    if found is None:
         return
     marker = _marker_path(scope_dir)
-    if marker is None:
-        return
-    with open(marker, encoding="utf-8") as fh:
-        found = fh.read().strip()
     if found not in SUPPORTED:
         sys.stderr.write(
             f"Treenail spec version {found!r} in {marker} is not supported by "

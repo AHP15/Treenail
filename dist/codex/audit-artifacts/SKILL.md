@@ -19,7 +19,7 @@ Verify the structural invariants of a scope. The script decides everything mecha
 
 1. **Scope.** Project (`docs`) or one feature (`docs/features/<name>`).
 
-2. **Mechanical pass.** `python3 ~/.treenail/scripts/audit.py <scope-dir> [--project docs]`. It prints a BLOCKER / WARN / INFO report and exits 1 if any BLOCKER exists. It covers: INDEX ↔ record consistency (using `reindex.py`'s own projection), header-ID/filename/zero-padding, IDs duplicated across active and archive, empty claimed files, required fields, enum values, every link resolving (active or archive, same scope), supersession and promotion symmetry, bare IDs copied verbatim by `promote`, dependency cycles, Evidence anchor shape, and retrospective `Boundary-end`. Field completeness is checked on active records only — archived records are frozen, so only their links are checked.
+2. **Mechanical pass.** `python3 ~/.treenail/scripts/audit.py <scope-dir> [--project docs]`. It prints a BLOCKER / WARN / INFO report and exits 1 if any BLOCKER exists. It covers: INDEX ↔ record consistency (using `reindex.py`'s own projection), header-ID/filename/zero-padding, IDs duplicated across active and archive, empty claimed files, required fields, enum values, every link resolving (active or archive, same scope), supersession and promotion symmetry, bare IDs copied verbatim by `promote`, dependency cycles, Evidence anchor shape, and retrospective `Boundary-end`. On a project stamped spec `2` (`docs/.treenail-version`) it also warns on missing behavior detail: an active `M`/`L` task that is `todo`/`in_progress` with no `Behavior`, an active `done` task with no `Verification`, and an active `high`/`critical` risk with no `Trigger` or `Detection`. A v1 or unmarked project never gets these warnings. Field completeness is checked on active records only — archived records are frozen, so only their links are checked.
 
 3. **Judgment pass** — what the script cannot decide:
    - **Defer-trigger quality.** Is each `defer` Action's trigger observable (threshold, date, event)? "When it becomes a problem" is not a trigger → Warn.
@@ -29,7 +29,7 @@ Verify the structural invariants of a scope. The script decides everything mecha
 
 4. **Report** grouped by severity:
    - **Blocker** — downstream will misbehave: pending dispositions, dangling refs, missing required fields, cycles, broken promotion links, INDEX drift, empty claimed files.
-   - **Warn** — smells: thin defer triggers, undecomposed mitigations, all-dropped mitigations, verbatim-copied promotion links.
+   - **Warn** — smells: thin defer triggers, undecomposed mitigations, all-dropped mitigations, verbatim-copied promotion links, missing spec-v2 behavior detail.
    - **Info** — harmless: ID gaps (lost mint races), terminal records awaiting reap, missing optional fields.
 
    Give each finding its remedy:

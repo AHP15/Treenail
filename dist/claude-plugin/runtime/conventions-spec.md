@@ -1,6 +1,6 @@
 # Decision, Risk, Task, Retrospective Conventions — Spec
 
-Spec-version: 1
+Spec-version: 2
 
 This is the schema. For exemplars, see `CONVENTIONS-EXAMPLES.md`.
 
@@ -9,6 +9,18 @@ writes it to `docs/.treenail-version` (alongside this spec and the
 examples), and the record-parsing scripts refuse
 loudly (rather than guess) on a project stamped with a spec version they do not
 support. Bump `Spec-version` on any breaking schema change.
+
+**Version history.**
+- `1` — initial schema.
+- `2` — adds optional behavior-detail fields that are never projected into
+  INDEX: decision `Behavior` / `Invariants` / `Edge cases` / `Prior art /
+  alternatives considered`; risk `Trigger` / `Detection` / `Source`; task
+  `Behavior` / `Contract` / `Must not change` / `Verification`. Every v1
+  record is a valid v2 record, so the runtime parses both. The only
+  behavioral difference is in `audit-artifacts`: on a project stamped `2`
+  it warns about missing behavior detail (see each section's "Spec v2
+  audit checks"). Migration for a v1 project is opt-in: rewrite
+  `docs/.treenail-version` to `2` when you want those warnings.
 
 ---
 
@@ -150,10 +162,28 @@ fields below follow the header, in order:
 - **Date promoted**: YYYY-MM-DD when `promoted`; empty otherwise
 - **Context**: 2-3 sentences on the problem and constraints
 - **Decision**: the choice, declarative
-- **Rationale**: 2-3 sentences on why this over alternatives
+- **Rationale**: 2-3 sentences on why this over alternatives. When a web
+  finding shaped the choice, cite its URL and retrieval date here.
+- **Behavior**: optional (v2); the observable behavior the decision
+  commits to, as short given/when/then lines or bullets: exact semantics
+  for units, rounding, time zones, ordering, null vs. empty, and boundary
+  values wherever the decision touches them
+- **Invariants**: optional (v2); what must always stay true once the
+  decision is implemented (e.g. "a charge is never recorded twice for one
+  idempotency key")
+- **Edge cases**: optional (v2); the failure, concurrency, and boundary
+  cases the decision settles, with the settled outcome for each
+- **Prior art / alternatives considered**: optional (v2); existing tools,
+  patterns, or standards that were weighed, each with adopt / borrow /
+  reject and a one-line reason (with source links when they came from
+  web research)
 - **Supersedes** / **Superseded by**: optional, intra-scope D-NNN links
 - **Promoted to** / **Promoted from**: optional cross-scope link in the
   form `project:D-NNN` or `feature:<name>/D-NNN`
+
+The v2 fields are where interview detail is kept so that later steps
+(`decompose-plan`, `task-brief`) don't have to invent semantics. Indented
+sub-bullets under a field are continuation lines of that field.
 
 ### `decisions/INDEX.md` line format
 
@@ -207,6 +237,14 @@ the header, in order:
 - **Date resolved**: YYYY-MM-DD when a `fix` or `defer` risk has been
   explicitly confirmed spent and is ready to reap; empty otherwise
 - **Description**: 2-3 sentences on the concrete failure mode
+- **Trigger**: optional (v2); the specific input, event, or condition
+  that sets the failure off
+- **Detection**: optional (v2); how we would notice it happening, or
+  "none: silent" (a silent failure should raise Severity)
+- **Source**: optional (v2); evidence behind Severity/Likelihood: a CVE,
+  advisory, issue, public postmortem, or traffic data, with URL and
+  retrieval date. Prefix with `Known in the wild:` when it cites a real
+  incident or CVE; mark the risk `Speculative:` when no evidence exists
 - **Disposition rationale**: 1-2 sentences on why this disposition
 - **Action**: links to decision changes, mitigation T-NNN IDs, defer
   triggers, or "none"
@@ -214,6 +252,9 @@ the header, in order:
   standalone risk on code no decision explains (e.g. from
   `extract-decisions`) legitimately has none
 - **Promoted to** / **Promoted from**: optional cross-scope link
+
+**Spec v2 audit checks** (only on a project stamped `2`): an active
+`high` or `critical` risk with no `Trigger` or no `Detection` is a Warn.
 
 ### `risks/INDEX.md` line format
 
@@ -258,7 +299,17 @@ follow the header, in order:
 - **Implements**: optional D-NNN links
 - **Mitigates**: optional R-NNN links
 - **Depends on**: optional T-NNN links
-- **Acceptance**: one sentence checkable against a diff
+- **Acceptance**: one sentence checkable against a diff. Stays one line:
+  INDEX consumers and audits read it as the done bar's summary
+- **Behavior**: optional (v2); 3-7 given/when/then scenarios, including
+  edge and failure cases. These are the scenarios the implementer turns
+  into tests
+- **Contract**: optional (v2); for every seam with a task in `Depends on`
+  (or that depends on this one): data shape, units, null/empty semantics,
+  error and return contract, ordering, idempotency. Producer and consumer
+  tasks state the same contract
+- **Must not change**: optional (v2); existing behavior and callers this
+  task must keep working
 - **Evidence**: optional; one or more code anchors that demonstrate the
   task landed in the tree. Each anchor is one of:
   - `file:<path>` — the path exists (relative to repo root)
@@ -306,6 +357,10 @@ follow the header, in order:
   notice that the relevant code *inside* was ripped out, which is exactly
   the drift detection is meant to catch. Reserve `file:` for acceptance that
   is genuinely about a file's existence.
+- **Verification**: optional (v2); filled when the task is marked
+  `done`: the test, typecheck, and lint commands that ran and their result
+  (e.g. `npm test -- refresh: 14 passed`). This is the behavioral proof;
+  Evidence anchors stay the presence proof
 - **Date done**: YYYY-MM-DD when `done`; empty otherwise
 - **Date dropped**: YYYY-MM-DD when `dropped`; empty otherwise. The
   machine-readable terminal date for a dropped task — it is what the INDEX
@@ -318,6 +373,10 @@ At least one of `Implements` or `Mitigates` is required. `Evidence` is
 optional but strongly encouraged on any task whose Acceptance maps to a
 specific file, symbol, or test — it is what lets `reconcile-status`
 detect plan-vs-code drift rather than trusting the status flag.
+
+**Spec v2 audit checks** (only on a project stamped `2`): an active `M` or
+`L` task that is `todo` or `in_progress` with no `Behavior` is a Warn; an
+active `done` task with no `Verification` is a Warn.
 
 ### `tasks/INDEX.md` line format
 

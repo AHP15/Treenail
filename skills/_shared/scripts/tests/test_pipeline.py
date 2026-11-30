@@ -32,6 +32,7 @@ SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SCRIPTS)
 
 import reindex  # noqa: E402  (path set above)
+import spec_version  # noqa: E402
 
 PY = sys.executable
 
@@ -509,6 +510,102 @@ class TestAudit(unittest.TestCase):
         rc, out, _ = run("audit.py", docs)
         self.assertEqual(rc, 0)
         self.assertIn("not yet decomposed", out)
+
+
+class TestAuditSpecV2(unittest.TestCase):
+    """Spec v2 behavior-detail warnings fire only on a project stamped `2`,
+    so v1 projects (written before the fields existed) get no new noise."""
+
+    THIN_M_TASK = """
+        ## T-020: Medium task with no behavior scenarios
+        - **Status**: todo
+        - **Size**: M
+        - **Implements**: D-001
+        - **Acceptance**: x.
+    """
+    DONE_UNVERIFIED = """
+        ## T-021: Done with no verification note
+        - **Status**: done
+        - **Size**: S
+        - **Implements**: D-001
+        - **Acceptance**: x.
+        - **Evidence**: `file:README.md`
+        - **Date done**: 2025-01-02
+    """
+    HIGH_RISK_NO_TRIGGER = """
+        ## R-020: High risk with no trigger or detection
+        - **Severity**: high
+        - **Likelihood**: low
+        - **Disposition**: accept
+        - **Date**: 2025-01-02
+        - **Description**: something breaks.
+        - **Disposition rationale**: fine.
+        - **Action**: none
+        - **Related decisions**: D-001
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.docs = build_clean_scope(self.tmp)
+        write(f"{self.docs}/tasks/T-020.md", self.THIN_M_TASK)
+        write(f"{self.docs}/tasks/T-021.md", self.DONE_UNVERIFIED)
+        write(f"{self.docs}/risks/R-020.md", self.HIGH_RISK_NO_TRIGGER)
+        run("reindex.py", self.docs, "tasks")
+        run("reindex.py", self.docs, "risks")
+
+    def stamp(self, version):
+        with open(f"{self.docs}/.treenail-version", "w", encoding="utf-8") as fh:
+            fh.write(version + "\n")
+
+    def test_v2_warns_on_missing_behavior_detail(self):
+        self.stamp("2")
+        rc, out, err = run("audit.py", self.docs)
+        self.assertEqual(rc, 0, f"v2 checks must only warn:\n{out}{err}")
+        self.assertIn("T-020: M task has no 'Behavior'", out)
+        self.assertIn("T-021: done task has no 'Verification'", out)
+        self.assertIn("R-020: high risk has no Trigger or Detection", out)
+
+    def test_v1_and_unmarked_projects_get_no_v2_warnings(self):
+        for version in (None, "1"):
+            if version:
+                self.stamp(version)
+            rc, out, err = run("audit.py", self.docs)
+            self.assertEqual(rc, 0, f"{out}{err}")
+            for needle in ("'Behavior'", "'Verification'", "Trigger"):
+                self.assertNotIn(needle, out, f"version {version!r}")
+
+    def test_v2_fields_present_clear_the_warnings(self):
+        self.stamp("2")
+        def extend(body, extra):
+            return textwrap.dedent(body) + textwrap.dedent(extra).lstrip("\n")
+        write(f"{self.docs}/tasks/T-020.md", extend(self.THIN_M_TASK, """
+            - **Behavior**:
+              - given an empty cart, when checking out, then 400 is returned
+            - **Contract**: returns null when not found; never throws.
+        """))
+        write(f"{self.docs}/tasks/T-021.md", extend(self.DONE_UNVERIFIED, """
+            - **Verification**: `npm test`: 12 passed
+        """))
+        write(f"{self.docs}/risks/R-020.md", extend(self.HIGH_RISK_NO_TRIGGER, """
+            - **Trigger**: two writers commit in the same second.
+            - **Detection**: none: silent.
+        """))
+        run("reindex.py", self.docs, "tasks")
+        run("reindex.py", self.docs, "risks")
+        rc, out, err = run("audit.py", self.docs)
+        self.assertEqual(rc, 0, f"{out}{err}")
+        for rid in ("T-020:", "T-021:", "R-020:"):
+            self.assertNotIn(f"  {rid} ", out.split("== INFO ==")[0])
+
+    def test_runtime_accepts_both_versions_and_refuses_unknown(self):
+        for version in ("1", "2"):
+            self.stamp(version)
+            rc, _, err = run("reindex.py", self.docs, "tasks")
+            self.assertEqual(rc, 0, err)
+        self.stamp("3")
+        rc, _, err = run("reindex.py", self.docs, "tasks")
+        self.assertEqual(rc, 4)
+        self.assertIn("not supported", err)
 
 
 class TestAuditCrossChecks(unittest.TestCase):
@@ -1357,7 +1454,7 @@ class TestBootstrap(unittest.TestCase):
         for rel in ("CONVENTIONS-SPEC.md", "CONVENTIONS-EXAMPLES.md"):
             self.assertTrue(os.path.isfile(os.path.join(docs, rel)), rel)
         with open(os.path.join(docs, ".treenail-version"), encoding="utf-8") as fh:
-            self.assertEqual(fh.read().strip(), "1")
+            self.assertEqual(fh.read().strip(), spec_version.SPEC_VERSION)
         for art in ("decisions", "risks", "tasks"):
             self.assertTrue(os.path.isfile(os.path.join(feature, art, "INDEX.md")))
         self.assertFalse(os.path.exists(os.path.join(feature, "CONVENTIONS-SPEC.md")))

@@ -10,10 +10,10 @@ description: 'Build the task list in parallel waves instead of one task at a tim
 
 > Python 3 preflight: this skill runs Treenail scripts, which need Python 3 (there is no by-hand fallback). Before any interview or analysis work, confirm Python 3 runs (`python3 --version`, or `py -3 --version` on Windows). If it does not, stop immediately and tell the user "Python 3 required — see install docs"; do not begin the work, so nothing completed is lost to a script failure.
 
-The parallel counterpart of `task-brief`. Each wave builds up to `--max` tasks at once, each in its own git worktree, then merges them behind the tests. Per-task correctness (brief, build to Acceptance, verified Evidence) is still `task-brief`'s procedure; this skill only orchestrates. Parallel is faster in elapsed time but costs more tokens than sequential, because every worker starts with a fresh context.
+The parallel counterpart of `task-brief`. Each wave builds up to `--max` tasks at once, each in its own git worktree, then merges them behind the tests. Per-task correctness (brief, test-first build, verified Evidence) is still `task-brief`'s procedure; this skill only orchestrates. Parallel is faster in elapsed time but costs more tokens than sequential, because every worker starts with a fresh context.
 
 **Reads:** `tasks/`, `risks/`, the decisions and risks each wave task links to, and the codebase; the spec is `docs/CONVENTIONS-SPEC.md`.
-**Writes:** code (via merged worker branches), each wave task's Status / `Date done` / `Date dropped` / Evidence / Notes, INDEX files (via script), and git commits.
+**Writes:** code (via merged worker branches), each wave task's Status / `Date done` / `Date dropped` / Verification / Evidence / Notes, INDEX files (via script), and git commits.
 
 ## Steps
 
@@ -29,7 +29,7 @@ The parallel counterpart of `task-brief`. Each wave builds up to `--max` tasks a
    - git has a clean working tree on a non-default branch (offer to create one);
    - you know the project's test command (find it in the repo or ask).
 
-   If this agent cannot run subagents in isolated worktrees, use **sequential fallback**: run the same waves, building each task in this session per `task-brief` steps 3-6. The results are the same, just slower.
+   If this agent cannot run subagents in isolated worktrees, use **sequential fallback**: run the same waves, building each task in this session per `task-brief` steps 3-7. The results are the same, just slower.
 
 3. **Pick the wave.** `python3 ~/.treenail/scripts/waves.py <scope-dir> --max N [--only …]`. It prints:
    - `WAVE`: the tasks to build now;
@@ -42,7 +42,7 @@ The parallel counterpart of `task-brief`. Each wave builds up to `--max` tasks a
 
 5. **Launch the workers all at once.** Spawn one subagent per wave task in a single step, each in its own isolated git worktree (on Claude Code, the Agent tool with worktree isolation). Give each worker:
    - its brief, verbatim;
-   - "Implement exactly T-NNN, following `task-brief` steps 5-6 in **worker mode**: build to the Acceptance; on landing, write only `tasks/T-NNN.md` (Status, `Date done` or `Date dropped`, verified Evidence, Notes); don't run `reindex.py` or edit any other record; run the tests; commit on your branch.";
+   - "Implement exactly T-NNN, following `task-brief` steps 5-7 in **worker mode**: build test-first to the Acceptance and Behavior; self-review the diff; on landing, write only `tasks/T-NNN.md` (Status, `Date done` or `Date dropped`, Verification, verified Evidence, Notes); don't run `reindex.py` or edit any other record; run the tests; commit on your branch.";
    - "If the work needs a decision the records don't cover, stop without landing and report it. Note any new risk in your report.";
    - "Report: landed / dropped / stopped-for-decision, your branch name, files changed, the Evidence anchors written, and the test result."
 

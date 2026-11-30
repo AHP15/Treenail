@@ -33,6 +33,7 @@ import sys
 
 import anchors
 import reindex  # same dir; import-safe (guarded by __main__)
+from spec_version import read_spec_version
 
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
@@ -223,7 +224,7 @@ def check_decisions(scope, decs, f):
         check_dates(rid, fields, f, "Date")
 
 
-def check_risks(scope, risks, decs, tasks, f, decompose_ran):
+def check_risks(scope, risks, decs, tasks, f, decompose_ran, v2=False):
     is_feature = "/features/" in scope.replace(os.sep, "/")
     for rid, (title, fields, active, _) in risks.items():
         if rid == "__empty__":
@@ -289,10 +290,15 @@ def check_risks(scope, risks, decs, tasks, f, decompose_ran):
         if disp in {"fix", "defer"} and not active and not fields.get("Date resolved", "").strip():
             f.warn(f"{rid}: archived {disp} risk missing 'Date resolved' "
                    f"(archive compaction will hold it)")
+        if v2 and active and sev in {"high", "critical"}:
+            missing = [n for n in ("Trigger", "Detection") if not fields.get(n, "").strip()]
+            if missing:
+                f.warn(f"{rid}: {sev} risk has no {' or '.join(missing)} — "
+                       f"state the concrete trigger and how we would notice it")
         check_dates(rid, fields, f, "Date", "Date resolved")
 
 
-def check_tasks(scope, tasks, decs, risks, f):
+def check_tasks(scope, tasks, decs, risks, f, v2=False):
     # dependency graph for cycle detection (within scope)
     deps = {}
     for rid, (title, fields, active, _) in tasks.items():
@@ -333,6 +339,16 @@ def check_tasks(scope, tasks, decs, risks, f):
             f.info(f"{rid}: 'Date dropped' set but status is {status!r}")
         if status == "done" and active and not fields.get("Evidence", "").strip():
             f.info(f"{rid}: done task has no Evidence anchor (coverage gap)")
+        # Spec v2: behavior detail. Gated on the project's stamp so a v1
+        # project, written before these fields existed, gets no new noise.
+        if v2 and active:
+            if size in {"M", "L"} and status in {"todo", "in_progress"} \
+                    and not fields.get("Behavior", "").strip():
+                f.warn(f"{rid}: {size} task has no 'Behavior' scenarios — "
+                       f"the implementer will have to guess edge cases")
+            if status == "done" and not fields.get("Verification", "").strip():
+                f.warn(f"{rid}: done task has no 'Verification' — no record "
+                       f"that its tests ran and passed")
         # Evidence anchor shape. A `done` task's Evidence is the proof
         # reconcile-status resolves against the tree, so an unresolvable
         # (prose, not anchor) Evidence on a done task is a BLOCKER — it
@@ -606,8 +622,9 @@ def main(argv):
         ids_gaps(records, reindex.PREFIX[artifact], f)
 
     check_decisions(scope, decs, f)
-    check_risks(scope, risks, decs, tasks, f, decompose_ran)
-    check_tasks(scope, tasks, decs, risks, f)
+    v2 = (read_spec_version(scope) or "1") != "1"
+    check_risks(scope, risks, decs, tasks, f, decompose_ran, v2)
+    check_tasks(scope, tasks, decs, risks, f, v2)
     check_terminal_in_active(decs, risks, tasks, f)
     check_retrospectives(scope, f)
     check_retro_index(scope, f)

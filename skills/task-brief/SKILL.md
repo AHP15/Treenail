@@ -1,12 +1,12 @@
 ---
 name: task-brief
-description: 'Drive implementation of the sequenced plan — work tasks one at a time, but continuously across a user-bounded batch (one task, a phase, or "until you need me"), instead of cold-reinvoking per task. For each task it assembles a build-ready brief from the full decision + risk + conventions context, then enforces the per-task status hygiene the rest of the pipeline depends on: flip to `in_progress` at start, and at completion fill `Date done` plus machine-resolvable `Evidence` anchors verified to resolve before they are written. Use to start building, get a brief for what to build next, work through a phase, or correctly close out a finished task.'
+description: 'Drive implementation of the sequenced plan — work tasks one at a time, but continuously across a user-bounded batch (one task, a phase, or "until you need me"), instead of cold-reinvoking per task. For each task it assembles a build-ready brief from the full decision + risk + conventions context, then enforces the per-task status hygiene the rest of the pipeline depends on: flip to `in_progress` at start, build test-first against the task''s Behavior scenarios, and at completion — only once those tests pass — fill `Date done`, a `Verification` note, and machine-resolvable `Evidence` anchors verified to resolve before they are written. Use to start building, get a brief for what to build next, work through a phase, or correctly close out a finished task.'
 ---
 
-Execute the plan task by task in warm context. Pick the next task, brief it, build it, land it with verified evidence, and continue. The loop is a convenience. The per-task write-backs are what correctness rests on, because `reconcile-status` reads them, so never skip them to go faster.
+Execute the plan task by task in warm context. Pick the next task, brief it, build it test-first, land it with verified evidence, and continue. The loop is a convenience. The per-task write-backs are what correctness rests on, because `reconcile-status` reads them, and passing tests are what shows the code does the right thing rather than merely exists. Never skip either to go faster.
 
-**Reads:** `tasks/`, the decisions and risks each task links to (active + archive), `risks/INDEX.md`, the codebase; the spec is `docs/CONVENTIONS-SPEC.md`.
-**Writes:** code, plus each worked task's Status, `Date done` / `Date dropped`, Evidence, Notes, and its INDEX line (via script).
+**Reads:** `tasks/`, the decisions and risks each task links to (active + archive), the landed code of each dependency, `risks/INDEX.md`, the codebase; the spec is `docs/CONVENTIONS-SPEC.md`.
+**Writes:** code and tests, plus each worked task's Status, `Date done` / `Date dropped`, Evidence, Verification, Notes, and its INDEX line (via script).
 
 ## Steps
 
@@ -14,33 +14,52 @@ Execute the plan task by task in warm context. Pick the next task, brief it, bui
 
 2. **Pick.** The open set is `in_progress`, then `todo`, excluding tasks whose `Depends on` aren't all `done`. Follow the user's `sequence-work` phasing if they have one; otherwise prefer tasks that unblock others or mitigate `high`/`critical` risks. Say which task you picked and why.
 
-3. **Brief.** Load the full bodies: the task (its Acceptance is the bar), each `Implements` decision (Decision and Rationale: what to build and why, which you don't re-litigate), and each `Mitigates` risk (Description is the failure not to reintroduce; Action is the guard). Grep the code for what the Acceptance names. Then emit:
+3. **Brief.** Load the full bodies **fresh for every task**, even mid-batch — briefs written from memory thin out over a long run: the task (Acceptance is the bar's summary; Behavior, Contract, and Must not change are the rest of it), each `Implements` decision (Decision and Rationale: what to build and why, which you don't re-litigate; Behavior / Invariants / Edge cases are the settled semantics), and each `Mitigates` risk (Description and Trigger are the failure not to reintroduce; Action is the guard). For each `Depends on` task, read the code it actually landed via its Evidence, not just its plan, and check it against the Contract this task consumes. Trace the current behavior in the code from its entry point through the owning layers, and find every caller of what you'll change. Then emit:
    - **Goal** — the task, in one declarative line.
    - **Why** — the decision's load-bearing constraint.
    - **Guard** — the risk not to reintroduce (omit if the task only implements).
    - **Acceptance** — verbatim from the task.
+   - **Current behavior trace** — entry point → owning layers → where the change lands.
+   - **Invariants** — what must stay true (decision, guard, and code).
+   - **Behavior scenarios** — the task's given/when/then list; if it has none, derive them from the decision and the Acceptance and mark them derived.
+   - **Contracts** — consumed (checked against dependencies' landed code) and produced.
+   - **Callers affected** — each caller and what it expects, including the task's Must not change.
    - **Target anchors** — the Evidence the finished work should make resolve; pre-seed them if the task has none.
    - **Out of scope** — settled questions and work that belongs to other tasks.
 
-4. **Start.** Set the task to `Status: in_progress` and run `python3 ~/.claude/skills/_shared/scripts/reindex.py <scope-dir> tasks`, so an interrupted build leaves state that is correct and audit-clean. A trivially small task may jump straight to `done` at step 6.
+4. **Start.** Set the task to `Status: in_progress` and run `python3 ~/.claude/skills/_shared/scripts/reindex.py <scope-dir> tasks`, so an interrupted build leaves state that is correct and audit-clean. A trivially small task may jump straight to `done` at step 7.
 
-5. **Build** to the Acceptance and nothing more. If the work exposes a **new decision**, stop the loop and route it to `challenge-me`; never decide inside a task. A **new risk**: note it for `red-team-me` and continue.
+5. **Build — test first.** Build what satisfies the Acceptance, the Behavior scenarios, and the decision's intent together, within the task's scope.
+   - Turn each scenario into a test in the project's existing framework and run it: it must **fail** before the change.
+   - Implement until those tests pass, then run the related suite plus the project's typecheck and lint, and keep the commands and results.
+   - For L tasks, or batches of more than about 3 tasks, consider building in a fresh subagent with the brief as its prompt. Not for short tasks — the cost outweighs the gain.
 
-6. **Land.**
-   - **Done:** set `Status: done` and `Date done: <today>`. Write Evidence anchors (spec § TASKS) for the code that landed, and **resolve each one before writing it** with `python3 ~/.claude/skills/_shared/scripts/reconcile.py <scope-dir> --check '<anchor>'` (one `--check` per anchor; it applies reconcile's exact rules and says why a failing anchor fails). An unresolved or prose anchor on a done task is an `audit-artifacts` Blocker and fakes drift. Explanation goes in Notes.
+   **Stop the loop and hand back** when:
+   - the work exposes a **new decision** — route it to `challenge-me`; never decide inside a task;
+   - the **Acceptance and the decision's intent disagree** — don't pick one silently;
+   - a scenario or contract is **ambiguous** (two readings, different behavior), or a dependency's landed code breaks the consumed Contract.
+
+   Small, low-stakes assumptions may proceed: write each in Notes and report it. A **new risk**: note it for `red-team-me` and continue.
+
+6. **Self-review.** Review the diff against the brief: every scenario has a passing test; the Guard's failure is not reintroduced; contracts match the code; every affected caller still works; nothing outside scope changed. For M/L tasks, optionally run a code-review tool at medium effort or higher where the agent has one. Fix what it finds.
+
+7. **Land.**
+   - **Gate:** never mark a task `done` with failing or unrun tests. If the project has no test harness, say so in Verification and in the report rather than skipping silently.
+   - **Done:** set `Status: done` and `Date done: <today>`. Fill **Verification** with the test, typecheck, and lint commands and their results. Write Evidence anchors (spec § TASKS) for the code that landed, and **resolve each one before writing it** with `python3 ~/.claude/skills/_shared/scripts/reconcile.py <scope-dir> --check '<anchor>'` (one `--check` per anchor; it applies reconcile's exact rules and says why a failing anchor fails). An unresolved or prose anchor on a done task is an `audit-artifacts` Blocker and fakes drift. Explanation goes in Notes.
    - **Can't land** (infeasible or redundant): set `Status: dropped`, `Date dropped: <today>`, and a Notes line saying why. Never leave a task stranded in `in_progress`.
    - Then run `python3 ~/.claude/skills/_shared/scripts/reindex.py <scope-dir> tasks`.
 
-7. **Loop or stop.** Return to step 2 unless the batch is done, nothing is eligible, a new decision came up, an anchor wouldn't resolve, or the user wants to go task by task. Report what you completed and what stopped you.
+8. **Loop or stop.** Return to step 2 unless the batch is done, nothing is eligible, a step 5 stop condition fired, tests can't be made to pass, an anchor wouldn't resolve, or the user wants to go task by task. Report what you completed, each task's Verification result, any assumptions written to Notes, and what stopped you.
 
-**Worker mode.** When `parallel-work` runs you as a worker for one task in its own worktree, do steps 5-6 for exactly that task, with three changes:
+**Worker mode.** When `parallel-work` runs you as a worker for one task in its own worktree, do steps 5-7 for exactly that task (the orchestrator gives you the step 3 brief), with three changes:
 - write only `tasks/T-NNN.md` and skip both `reindex.py` calls (the orchestrator projects INDEX after merging);
 - commit on your branch;
-- report instead of looping (step 7).
+- report instead of looping (step 8).
 
 ## Never
 
 - Triage, mint or supersede decisions, promote, or reorder the whole plan. This skill implements tasks already planned; it does not amend the plan.
+- Mark a task `done` without a passing test run recorded in Verification.
 
 ## Next
 
