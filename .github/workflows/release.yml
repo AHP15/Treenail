@@ -41,7 +41,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          registry-url: https://registry.npmjs.org
 
       # Trusted publishing needs npm >= 11.5.1.
       - name: Update npm
@@ -70,8 +69,15 @@ jobs:
         if: steps.version.outputs.published == 'false'
         working-directory: cli
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --provenance --access public
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        # Configure a token only when the secret exists: an empty token in
+        # .npmrc stops npm from using the trusted-publishing (OIDC) login.
+        # Verbose output shows the OIDC exchange result if auth fails.
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            npm config set //registry.npmjs.org/:_authToken "$NPM_TOKEN"
+          fi
+          npm publish --provenance --access public --loglevel verbose
 
       - name: Create tag and GitHub release
         env:
