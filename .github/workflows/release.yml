@@ -1,0 +1,86 @@
+name: Release
+
+# Step 2 of a release: publish the version in cli/package.json on main.
+# Runs the full CI matrix plus the clean-environment tarball smoke, then
+# publishes to npm with provenance and creates the vX.Y.Z tag and GitHub
+# release. Safe to re-run: a version already on npm is not republished,
+# and only a missing GitHub release is created.
+#
+# npm auth: trusted publishing (OIDC) is preferred: on npmjs.com, add a
+# trusted publisher for this repo with workflow file `release.yml`. An
+# NPM_TOKEN repository secret (granular, publish access) also works.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # tag + GitHub release
+      id-token: write # npm trusted publishing and provenance
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      # Trusted publishing needs npm >= 11.5.1.
+      - name: Update npm
+        run: npm install -g npm@^11.5.1
+
+      - name: Read version
+        id: version
+        run: |
+          VERSION=$(node -p "require('./cli/package.json').version")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if npm view "treenail@$VERSION" version >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::treenail@$VERSION is already on npm; skipping publish"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify dist/ is in sync
+        run: python build.py --check
+
+      - name: Clean-environment tarball smoke
+        if: steps.version.outputs.published == 'false'
+        run: node cli/test/smoke-tarball.mjs
+
+      - name: Publish to npm
+        if: steps.version.outputs.published == 'false'
+        working-directory: cli
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public
+
+      - name: Create tag and GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          if gh release view "v$VERSION" >/dev/null 2>&1; then
+            echo "::notice::release v$VERSION already exists"
+          else
+            gh release create "v$VERSION" --target "$GITHUB_SHA" \
+              --title "v$VERSION" --generate-notes
+          fi

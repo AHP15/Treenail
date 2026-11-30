@@ -1,0 +1,86 @@
+name: Prepare release
+
+# Step 1 of a release. main requires a pull request, so the version bump
+# lands as a PR: bump cli/package.json (the single repo version), rebuild
+# dist/ so every built skill and the runtime VERSION carry the new stamp,
+# and open a "Release vX.Y.Z" PR. Merge it, then run the Release workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "patch, minor, major, or an exact version (e.g. 0.3.0)"
+        required: true
+        default: patch
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Bump version
+        id: bump
+        working-directory: cli
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          case "$INPUT_VERSION" in
+            patch|minor|major) ;;
+            *) echo "$INPUT_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
+                 || { echo "::error::version must be patch, minor, major, or X.Y.Z"; exit 1; } ;;
+          esac
+          npm version "$INPUT_VERSION" --no-git-tag-version
+          VERSION=$(node -p "require('./package.json').version")
+          if npm view "treenail@$VERSION" version >/dev/null 2>&1; then
+            echo "::error::treenail@$VERSION is already on npm"; exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
+            echo "::error::tag v$VERSION already exists"; exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Rebuild dist/ with the new version stamp
+        run: |
+          python build.py
+          python build.py --check
+
+      - name: Open release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.bump.outputs.version }}
+        run: |
+          BRANCH="release/v$VERSION"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git add cli/package.json dist
+          git commit -m "Release v$VERSION" \
+            -m "Bump the single repo version to $VERSION and rebuild dist/, which restamps the skill-pack version in every built skill, the runtime VERSION, and the plugin manifest."
+          git push -u origin "$BRANCH"
+          # Opening the PR needs "Allow GitHub Actions to create and approve
+          # pull requests" (Settings > Actions > General). Without it the
+          # branch is still pushed and the summary links to open it by hand.
+          if ! gh pr create --base main --head "$BRANCH" --title "Release v$VERSION" \
+            --body "Version bump to \`$VERSION\` with rebuilt \`dist/\`. After merging, run the **Release** workflow on \`main\` to publish \`treenail@$VERSION\` to npm and create the \`v$VERSION\` GitHub release."; then
+            URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/compare/main...$BRANCH?expand=1"
+            echo "::warning::Could not open the PR automatically; open it at $URL"
+            echo "Open the release PR: $URL" >> "$GITHUB_STEP_SUMMARY"
+          fi
