@@ -26,7 +26,20 @@ tailoring conventions; skills load the spec only.
   single datastore is simpler to back up, monitor, and reason about.
   Moving off Postgres later is painful but well-trodden; running two
   stores now is complexity we can't yet justify.
+- **Invariants**:
+  - every billing write commits in one transaction with its ledger row
+  - no service other than the API writes to the billing schema
+- **Edge cases**:
+  - a migration that fails halfway rolls back in full; deploys never run
+    against a partially migrated schema
+- **Prior art / alternatives considered**: MySQL (reject: no
+  pgvector-equivalent we trust yet); Postgres + a dedicated search engine
+  (reject for now: second system to run before search is proven needed).
 ```
+
+The `Invariants`, `Edge cases`, and `Prior art` fields are optional (spec
+v2). They keep the detail the interview settled so later steps don't have
+to guess it.
 
 INDEX line: `D-007 | accepted | Use Postgres as the primary datastore`
 
@@ -189,6 +202,13 @@ INDEX line: `R-004 | defer | high | Postgres write throughput becomes the bottle
 - **Disposition rationale**: Can't eliminate — refresh tokens have to
   live somewhere on the client — but can bound the blast radius with
   rotation and anomaly detection.
+- **Trigger**: a refresh token copied off a rooted device is replayed
+  from a different client after the owner's next refresh.
+- **Detection**: none today (silent); after T-031, reuse of a rotated
+  token is logged and revokes the token family.
+- **Source**: Speculative for our clients; the attack pattern is the
+  one refresh-token rotation exists to stop (OAuth 2.0 Security BCP,
+  RFC 9700, retrieved 2025-08-23).
 - **Action**: Implement refresh token rotation on every use;
   invalidate the entire token family on reuse detection; log device
   fingerprint per refresh and alert on fingerprint changes. Tracked
@@ -239,17 +259,34 @@ INDEX line: `R-009 | mitigate | high | Refresh tokens leaked from client storage
 - **Acceptance**: every successful /token/refresh call invalidates the
   old refresh token and issues a new one; tests cover
   reuse-after-rotation.
+- **Behavior**:
+  - given a valid refresh token, when /token/refresh is called, then a
+    new token pair is returned and the old refresh token is invalid
+  - given an already-rotated token, when it is presented again, then
+    401 is returned and every token in its family is revoked
+  - given two concurrent refreshes with the same token, then exactly one
+    succeeds and the other is treated as reuse
+- **Contract**: produces `rotateRefreshToken(token) -> {access, refresh}`
+  and throws `TokenReuseError` on reuse; T-032 consumes the error to
+  revoke the family. Never returns null.
+- **Must not change**: access-token lifetime and the /token/refresh
+  response shape used by the mobile clients.
 - **Evidence**:
   - `symbol:src/auth/refresh.ts:rotateRefreshToken`
   - `grep:invalidate.*old refresh in src/auth`
   - `test:auth/refresh.reuse.spec.ts`
+- **Verification**: `npm test -- auth/refresh`: 14 passed (3 new);
+  `npm run typecheck` and `npm run lint` clean.
 - **Date done**: 2025-09-04
 ```
 
 The `Evidence` anchors let `reconcile-status` confirm D-019 is actually
 implemented in the tree — if `rotateRefreshToken` is later renamed or
 the test removed, reconcile flags *implementation drift* instead of
-trusting the `done` flag.
+trusting the `done` flag. `Behavior`, `Contract`, `Must not change`, and
+`Verification` are optional spec v2 fields: the scenarios became the
+tests, and `Verification` records that they ran and passed, which presence
+anchors alone cannot show.
 
 INDEX line: `T-031 | done | M | D-019,R-009 | Rotate refresh token on every use | 2025-09-04`
 

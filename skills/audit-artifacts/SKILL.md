@@ -91,6 +91,7 @@ layer; it remains authoritative.
    - Every `fix` has Action referencing an existing decision supersession.
    - Every risk has ≥1 `Related decisions: D-NNN` whose ID exists.
    - `Promoted to` only at feature scope.
+   - Spec v2 only (project's `docs/.treenail-version` is `2`): an active `high`/`critical` risk with no `Trigger` or no `Detection` is a Warn.
 
 5. TASKS invariants:
    - IDs unique, no duplicates. Gaps are allowed (lost mint races — Info only, see step 7); never renumber to close one.
@@ -98,6 +99,7 @@ layer; it remains authoritative.
    - `done` ⇔ non-empty `Date done`.
    - `Evidence` anchors, if present, are well-formed: each is a non-empty `file:`, `grep:`, `symbol:<path>:<regex>`, or `test:` anchor per CONVENTIONS-SPEC.md. Check shape only — whether an anchor *resolves* against the tree is `reconcile-status`'s job, not this skill's. A malformed anchor on a `done` task is a Blocker; on unfinished tasks it is a Warn. Empty `Evidence` on a `done` task is Info (coverage gap), not a violation.
    - Every `dropped` has a Notes line.
+   - Spec v2 only (project's `docs/.treenail-version` is `2`): an active `M`/`L` task that is `todo`/`in_progress` with no `Behavior` is a Warn; an active `done` task with no `Verification` is a Warn. A v1 or unmarked project is never warned for these fields, which didn't exist when its records were written.
    - Every `Depends on: T-NNN` resolves; no cycles.
    - Size ∈ {S, M, L}.
 
