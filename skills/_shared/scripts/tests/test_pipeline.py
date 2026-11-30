@@ -21,6 +21,7 @@ Run:  python3 -m unittest discover -s _shared/scripts/tests
 """
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -31,6 +32,7 @@ SCRIPTS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SCRIPTS)
 
 import reindex  # noqa: E402  (path set above)
+import spec_version  # noqa: E402
 
 PY = sys.executable
 
@@ -229,6 +231,12 @@ class TestReindexProjection(unittest.TestCase):
                 self.assertTrue(ln.strip(), f"blank line in {p}")
 
 
+    def test_ids_in_skips_scope_qualified_refs(self):
+        self.assertEqual(
+            reindex.ids_in("D-001, project:D-002, feature:billing/D-003 and D-004", "D"),
+            ["D-001", "D-004"])
+
+
 class TestReindexParser(unittest.TestCase):
     """Direct unit tests of the authoritative parser/projector."""
 
@@ -400,6 +408,54 @@ class TestAudit(unittest.TestCase):
         rc, out, _ = run("audit.py", self.docs)
         self.assertEqual(rc, 1)
         self.assertIn("hex commit sha", out)
+
+    def test_several_anchors_in_one_span_is_blocker(self):
+        for ev in ("grep:x in a.md; file:LICENSE",
+                   "`grep:x in a.py ; symbol:b.py:def y`",
+                   "`file:a.md, test:cli/test/x.mjs`"):
+            write(f"{self.docs}/tasks/T-020.md", f"""
+                ## T-020: Packed evidence
+                - **Status**: done
+                - **Size**: S
+                - **Implements**: D-001
+                - **Acceptance**: x.
+                - **Evidence**: {ev}
+                - **Date done**: 2025-01-01
+            """)
+            run("reindex.py", self.docs, "tasks")
+            rc, out, _ = run("audit.py", self.docs)
+            self.assertEqual(rc, 1, ev)
+            self.assertIn("several anchors in one span", out)
+
+    def test_commas_inside_one_anchor_are_fine(self):
+        write(f"{self.docs}/tasks/T-021.md", """
+            ## T-021: Comma in a pattern
+            - **Status**: done
+            - **Size**: S
+            - **Implements**: D-001
+            - **Acceptance**: x.
+            - **Evidence**: `grep:Claude Code, Codex CLI, and opencode in README.md`, `file:LICENSE`
+            - **Date done**: 2025-01-01
+        """)
+        run("reindex.py", self.docs, "tasks")
+        rc, out, _ = run("audit.py", self.docs)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("several anchors", out)
+
+    def test_invalid_regex_anchor_is_blocker(self):
+        write(f"{self.docs}/tasks/T-022.md", """
+            ## T-022: Unbalanced paren
+            - **Status**: done
+            - **Size**: S
+            - **Implements**: D-001
+            - **Acceptance**: x.
+            - **Evidence**: `grep:foo( in src/p.txt`
+            - **Date done**: 2025-01-01
+        """)
+        run("reindex.py", self.docs, "tasks")
+        rc, out, _ = run("audit.py", self.docs)
+        self.assertEqual(rc, 1)
+        self.assertIn("not a valid regex", out)
 
     def test_fix_risk_missing_decision_is_blocker(self):
         write(f"{self.docs}/risks/R-003.md", """
@@ -664,6 +720,62 @@ class TestAuditCrossChecks(unittest.TestCase):
         self.assertEqual(rc, 0, out)
 
 
+    def _risk(self, path, header, extra=""):
+        write(path, f"""
+            ## {header}
+            - **Severity**: high
+            - **Likelihood**: medium
+            - **Disposition**: accept
+            - **Date**: 2025-01-01
+            - **Description**: x
+            - **Disposition rationale**: y
+            {extra}
+        """)
+
+    def _promoted_risk_pair(self, dest_related):
+        tmp = tempfile.mkdtemp()
+        docs = os.path.join(tmp, "docs")
+        feature = os.path.join(docs, "features", "billing")
+        self._dec(f"{feature}/decisions/D-003.md", "D-003: feature choice")
+        self._dec(f"{docs}/decisions/D-003.md", "D-003: unrelated project choice")
+        self._risk(f"{feature}/risks/R-001.md", "R-001: feature risk", """
+            - **Action**: none
+            - **Related decisions**: D-003
+            - **Promoted to**: project:R-001
+            """)
+        self._risk(f"{docs}/risks/R-001.md", "R-001: promoted risk", f"""
+            - **Action**: none
+            - **Related decisions**: {dest_related}
+            - **Promoted from**: feature:billing/R-001
+            """)
+        run("reindex.py", docs)
+        run("reindex.py", feature)
+        return docs, feature
+
+    def test_promoted_risk_with_verbatim_bare_link_warns(self):
+        docs, feature = self._promoted_risk_pair("D-003")
+        rc, out, _ = run("audit.py", feature, "--project", docs)
+        self.assertIn("copied from R-001", out)
+
+    def test_promoted_risk_with_qualified_link_is_clean(self):
+        docs, feature = self._promoted_risk_pair("feature:billing/D-003")
+        rc, out, _ = run("audit.py", feature, "--project", docs)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("copied from", out)
+
+    def test_risk_without_related_decisions_is_info_not_warn(self):
+        tmp = tempfile.mkdtemp()
+        docs = os.path.join(tmp, "docs")
+        self._risk(f"{docs}/risks/R-001.md", "R-001: standalone risk",
+                   "- **Action**: none")
+        run("reindex.py", docs)
+        rc, out, _ = run("audit.py", docs)
+        self.assertEqual(rc, 0, out)
+        info = out.split("== INFO ==")[-1]
+        self.assertIn("no 'Related decisions'", info)
+        self.assertNotIn("== WARN ==", out)
+
+
 class TestCompactSelect(unittest.TestCase):
     def test_no_boundary_returns_1_and_skips(self):
         tmp = tempfile.mkdtemp()
@@ -775,6 +887,30 @@ class TestArchiveCycleReap(unittest.TestCase):
         self.assertIn("- **Date resolved**: 2025-12-02", body)
         with open(f"{docs}/risks/archive/INDEX.md", encoding="utf-8") as fh:
             self.assertIn("R-003 | fix | high |", fh.read())
+
+
+    def test_accept_risk_reaps_only_after_boundary_or_confirmation(self):
+        tmp = tempfile.mkdtemp()
+        docs = build_clean_scope(tmp)
+        write(f"{docs}/risks/R-004.md", """
+            ## R-004: Accepted residual
+            - **Severity**: low
+            - **Likelihood**: low
+            - **Disposition**: accept
+            - **Date**: 2099-01-01
+            - **Description**: x.
+            - **Disposition rationale**: y.
+            - **Action**: none
+            - **Related decisions**: D-001
+        """)
+        run("reindex.py", docs, "risks")
+        rc, out, _ = run("archive_cycle.py", docs, "--dry-run")
+        self.assertIn("skip  R-004  (accept awaiting retrospective boundary)", out)
+        rc, out, _ = run("archive_cycle.py", docs, "--confirm-risk", "R-004")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("accept user-confirmed", out)
+        with open(f"{docs}/risks/archive/R-004.md", encoding="utf-8") as fh:
+            self.assertNotIn("Date resolved", fh.read())
 
 
 class TestMintId(unittest.TestCase):
@@ -1019,6 +1155,564 @@ class TestReconcile(unittest.TestCase):
         rc, out, _ = run("reconcile.py", docs, "--root", root)
         self.assertIn("(verified)", out)
         self.assertEqual(rc, 0)
+
+
+    # -- shared helpers for the anchor-engine tests -----------------------
+
+    def _done(self, docs, evidence, tid="T-001"):
+        write(f"{docs}/tasks/{tid}.md", f"""
+            ## {tid}: anchor probe
+            - **Status**: done
+            - **Size**: S
+            - **Implements**: D-001
+            - **Acceptance**: x.
+            - **Evidence**: {evidence}
+            - **Date done**: 2025-02-01
+        """)
+
+    def _git(self, root, *args):
+        subprocess.run(["git", "-C", root, "-c", "user.email=t@test",
+                        "-c", "user.name=t", "-c", "commit.gpgsign=false",
+                        *args], check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+
+    def _head(self, root):
+        return subprocess.run(["git", "-C", root, "rev-parse", "--short",
+                               "HEAD"], capture_output=True,
+                              encoding="utf-8").stdout.strip()
+
+    # -- a record can never witness its own anchor ------------------------
+
+    def test_unscoped_grep_cannot_match_its_own_record(self):
+        # The only file containing the text is the task that declares it.
+        root, docs = self._root()
+        self._dec(docs, "D-001", "ghost")
+        self._done(docs, "`grep:ghost_feature_xyz`")
+        run("reindex.py", docs)
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertIn("IMPLEMENTATION DRIFT: T-001", out)
+        self.assertEqual(rc, 1)
+
+    def test_test_id_cannot_match_its_own_record(self):
+        root, docs = self._root()
+        self._dec(docs, "D-001", "ghost test")
+        self._done(docs, "`test:ghost_suite_xyz`")
+        run("reindex.py", docs)
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertIn("IMPLEMENTATION DRIFT: T-001", out)
+        self.assertEqual(rc, 1)
+
+    def test_other_records_and_retrospectives_do_not_witness(self):
+        # Neither a sibling record nor a retrospective quoting the text
+        # counts; real code elsewhere still does.
+        root, docs = self._root()
+        self._dec(docs, "D-001", "ghost")
+        self._done(docs, "`grep:ghost_feature_xyz`")
+        write(f"{docs}/retrospectives/2025-03-01.md",
+              "## Retrospective\n- quoted: ghost_feature_xyz\n")
+        run("reindex.py", docs)
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertEqual(rc, 1)
+        write(os.path.join(root, "src/ghost.py"), "ghost_feature_xyz = 1\n")
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertIn("D-001: implemented  (verified)", out)
+        self.assertEqual(rc, 0)
+
+    def test_feature_scope_excludes_project_records_too(self):
+        root, _docs = self._root()
+        project = os.path.join(root, "docs")
+        feature = os.path.join(project, "features", "web")
+        self._dec(feature, "D-001", "ghost")
+        self._done(feature, "`grep:ghost_feature_xyz`")
+        write(f"{project}/tasks/T-900.md", "## T-900: mentions ghost_feature_xyz\n")
+        run("reindex.py", feature)
+        rc, out, _ = run("reconcile.py", feature, "--root", root)
+        self.assertIn("IMPLEMENTATION DRIFT: T-001", out)
+        self.assertEqual(rc, 1)
+
+    def test_anchor_scoped_into_records_is_honoured(self):
+        # An explicit claim about a record (scoped into docs/) still resolves.
+        root, docs = self._root()
+        self._dec(docs, "D-001", "record claim")
+        self._done(docs, "`grep:Implements in docs/decisions`")
+        run("reindex.py", docs)
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertEqual(rc, 1)  # D-001.md has no "Implements" line
+        self._done(docs, "`grep:Rationale in docs/decisions`")
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertIn("(verified)", out)
+        self.assertEqual(rc, 0)
+
+    def test_record_exclusion_survives_scope_on_another_drive(self):
+        # Windows relpath raises ValueError across drives (CI checks out on
+        # D:, temp dirs live on C:); that must mean "no exclusion", not a
+        # crash of every script that calls derive().
+        import reconcile
+        from unittest import mock
+        with mock.patch.object(reconcile.os.path, "relpath",
+                               side_effect=ValueError("different drives")):
+            self.assertIsNone(reconcile.record_exclusion("C:/t/docs", "D:/repo"))
+
+    def test_resolver_excludes_records(self):
+        import reconcile
+        root, docs = self._root()
+        self._done(docs, "`grep:ghost_feature_xyz`")
+        exclude = reconcile.record_exclusion(docs, root)
+        r = lambda a: reconcile.resolve_anchor(a, root, exclude)
+        self.assertFalse(r("grep:ghost_feature_xyz"))
+        self.assertTrue(r("grep:rotateRefreshToken"))
+        self.assertTrue(r("grep:ghost_feature_xyz in docs/tasks"))
+
+    def test_pinned_anchor_cannot_match_record_committed_at_sha(self):
+        root, docs, _sha = self._pinned_root()
+        self._dec(docs, "D-001", "pinned ghost")
+        self._done(docs, "`grep:ghost_feature_xyz`")
+        self._git(root, "add", "docs")
+        self._git(root, "commit", "-qm", "records")
+        rsha = self._head(root)
+        self._done(docs, f"`git:{rsha}:grep:ghost_feature_xyz`")
+        run("reindex.py", docs)
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertIn("IMPLEMENTATION DRIFT: T-001", out)
+        self.assertEqual(rc, 1)
+
+    def test_packed_anchors_in_one_span_are_drift(self):
+        root, docs = self._root()
+        self._dec(docs, "D-001", "packed")
+        self._done(docs, "grep:rotateRefreshToken in src/auth; file:src/auth/refresh.ts")
+        run("reindex.py", docs)
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertIn("IMPLEMENTATION DRIFT: T-001", out)
+        self.assertEqual(rc, 1)
+        self._done(docs, "`grep:rotateRefreshToken in src/auth`, "
+                         "`file:src/auth/refresh.ts`")
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertIn("(verified)", out)
+        self.assertEqual(rc, 0)
+
+    # -- one engine, one rule set (no external search tool) ---------------
+
+    def test_named_path_inside_skipped_dir_is_searched(self):
+        # SKIP_DIRS (dist/, build/, ...) prunes only below the start point;
+        # a file, directory, or glob prefix the anchor names is searched.
+        import reconcile
+        root, _docs = self._root()
+        write(os.path.join(root, "dist/opencode/challenge-me/SKILL.md"),
+              "Hard rule — rationale first.\n")
+        f = "dist/opencode/challenge-me/SKILL.md"
+        r = lambda a: reconcile.resolve_anchor(a, root)
+        self.assertTrue(r(f"grep:Hard rule in {f}"))
+        self.assertTrue(r(f"grep:Hard rule in ./{f}"))
+        self.assertTrue(r("grep:Hard rule in dist/opencode"))
+        self.assertTrue(r("grep:Hard rule in dist/**/*.md"))
+        self.assertFalse(r(f"grep:Hard rule in {f}.missing"))
+        # Unscoped searches still skip generated output.
+        self.assertFalse(r("grep:Hard rule"))
+
+    def test_dist_anchor_verified_without_ripgrep(self):
+        # Nothing external is needed: same verdict with an empty PATH.
+        root, docs = self._root()
+        write(os.path.join(root, "dist/opencode/challenge-me/SKILL.md"),
+              "Hard rule — rationale first.\n")
+        self._dec(docs, "D-001", "dist evidence")
+        self._done(docs, "`grep:Hard rule — rationale first in "
+                         "dist/opencode/challenge-me/SKILL.md`")
+        run("reindex.py", docs)
+        # The script is launched by absolute path (PY), so PATH needs
+        # nothing on it.
+        env = dict(os.environ, PATH=os.path.join(root, "no-such-bin"))
+        rc, out, _ = run("reconcile.py", docs, "--root", root, env=env)
+        self.assertIn("D-001: implemented  (verified)", out)
+        self.assertEqual(rc, 0)
+
+    def test_file_selection_rules(self):
+        import reconcile
+        root, _docs = self._root()
+        write(f"{root}/.github/ci.yml", "only_in_hidden\n")
+        write(f"{root}/src/a/b.py", "nested_marker\n")
+        r = lambda a: reconcile.resolve_anchor(a, root)
+        self.assertTrue(r("grep:only_in_hidden"))      # hidden files count
+        self.assertFalse(r("grep:nested_marker in src/*.py"))  # * = one segment
+        self.assertTrue(r("grep:nested_marker in src/**/*.py"))
+        self.assertTrue(r("grep:nested_marker in src/*/b.py"))
+        self.assertTrue(r("grep:nested_marker in src/a/?.py"))
+        self.assertTrue(r("grep:nested_marker in src/a/[ab].py"))
+        self.assertFalse(r("grep:nested_marker in src/a/[!b].py"))
+
+    def test_git_ignored_files_are_not_searched(self):
+        import reconcile
+        root, _docs = self._root()
+        write(f"{root}/.gitignore", "gen/\n")
+        write(f"{root}/gen/out.txt", "only_in_ignored\n")
+        self._git(root, "init", "-q")
+        self._git(root, "add", ".gitignore", "src")
+        self._git(root, "commit", "-qm", "x")
+        write(f"{root}/new.txt", "only_untracked\n")
+        r = lambda a: reconcile.resolve_anchor(a, root)
+        self.assertFalse(r("grep:only_in_ignored"))
+        self.assertTrue(r("grep:only_in_ignored in gen/out.txt"))  # named file
+        self.assertTrue(r("grep:only_untracked"))  # in-flight work counts
+        self.assertTrue(r("grep:rotateRefreshToken"))
+
+    def test_matching_is_line_by_line_python_regex(self):
+        import reconcile
+        root, _docs = self._root()
+        write(f"{root}/src/v.txt", "version 42 here\nfoo\nbar\n")
+        with open(f"{root}/src/blob.bin", "wb") as fh:
+            fh.write(b"\0binary_marker\n")
+        r = lambda a: reconcile.resolve_anchor(a, root)
+        self.assertTrue(r("grep:version (?=42) in src/v.txt"))  # Python syntax
+        self.assertTrue(r(r"grep:^foo$ in src/v.txt"))          # line anchors
+        self.assertFalse(r(r"grep:foo\s+bar in src/v.txt"))     # no cross-line
+        self.assertFalse(r("grep:binary_marker"))               # binary skipped
+
+    def test_invalid_regex_is_malformed_not_literal(self):
+        root, docs = self._root()
+        self._dec(docs, "D-001", "bad regex")
+        write(f"{root}/src/p.txt", "call foo(\n")
+        self._done(docs, "`grep:foo( in src/p.txt`")
+        run("reindex.py", docs)
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertIn("not a valid regex", out)
+        self.assertEqual(rc, 1)
+        self._done(docs, r"`grep:foo\( in src/p.txt`")
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertEqual(rc, 0, out)
+
+    # -- pinned anchors use the same engine at the commit -----------------
+
+    def test_pinned_search_uses_the_same_engine(self):
+        import reconcile
+        root, _docs = self._root()
+        write(f"{root}/src/v.txt", "version 42 here\n-dash-start\n")
+        write(f"{root}/dist/gen.txt", "generated_only\n")
+        self._git(root, "init", "-q")
+        self._git(root, "add", "src", "dist")
+        self._git(root, "commit", "-qm", "x")
+        sha = self._head(root)
+        os.remove(f"{root}/src/v.txt")
+        r = lambda a: reconcile.resolve_anchor(a, root)
+        self.assertTrue(r(rf"git:{sha}:grep:version \d+ in src/v.txt"))
+        self.assertTrue(r(f"git:{sha}:grep:-dash-start in src/v.txt"))
+        self.assertTrue(r(f"git:{sha}:grep:version (?=42) in src"))
+        self.assertTrue(r(f"git:{sha}:grep:version in src/*.txt"))
+        self.assertTrue(r(f"git:{sha}:symbol:src/v.txt:^-dash"))
+        self.assertFalse(r(f"git:{sha}:grep:generated_only"))   # SKIP_DIRS
+        self.assertTrue(r(f"git:{sha}:grep:generated_only in dist/gen.txt"))
+        self.assertFalse(r("grep:version in src"))              # gone from tree
+        self.assertFalse(r("git:0000000:file:src/v.txt"))       # unknown commit
+
+    # -- scope grammar and failure reasons --------------------------------
+
+    def test_scope_grammar(self):
+        import anchors
+        import reconcile
+        root, _docs = self._root()
+        write(f"{root}/notes/my dir/f.md", "logged in user\n")
+        r = lambda a: reconcile.resolve_anchor(a, root)
+        self.assertTrue(r('grep:logged in user in "notes/my dir/f.md"'))
+        self.assertTrue(r(r"grep:logged in\ user"))
+        self.assertFalse(r("grep:logged in user"))  # last " in user" = scope
+        _k, parts, err = anchors.parse_anchor(r"grep:logged in\ user")
+        self.assertIsNone(err)
+        self.assertIsNone(parts["scope"])
+
+    def test_drift_line_names_the_reason(self):
+        root, docs = self._root()
+        self._dec(docs, "D-001", "reason")
+        self._done(docs, "`grep:logged in user`")
+        run("reindex.py", docs)
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertEqual(rc, 1)
+        self.assertIn("path not found: 'user'", out)
+        self.assertIn("write the space after 'in' as '\\ '", out)
+
+    def test_check_mode(self):
+        root, docs = self._root()
+        self._dec(docs, "D-001", "x")
+        rc, out, _ = run("reconcile.py", docs, "--root", root, "--check",
+                         "`symbol:src/auth/refresh.ts:rotateRefreshToken`")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("ok: symbol:", out)
+        rc, out, _ = run("reconcile.py", docs, "--root", root,
+                         "--check", "grep:nope_xyz in src",
+                         "--check", "file:LICENSE")
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.count("does not resolve"), 2)
+        rc, _out, err = run("reconcile.py", docs, "--root", root,
+                            "--check", "grep:a", "grep:b")
+        self.assertEqual(rc, 2)
+        self.assertIn("its own --check", err)
+
+class TestBootstrap(unittest.TestCase):
+    def test_fresh_feature_scope_bootstraps_project_root(self):
+        tmp = tempfile.mkdtemp()
+        docs = os.path.join(tmp, "docs")
+        feature = os.path.join(docs, "features", "billing")
+        rc, out, _ = run("bootstrap.py", feature)
+        self.assertEqual(rc, 0, out)
+        for rel in ("CONVENTIONS-SPEC.md", "CONVENTIONS-EXAMPLES.md"):
+            self.assertTrue(os.path.isfile(os.path.join(docs, rel)), rel)
+        with open(os.path.join(docs, ".treenail-version"), encoding="utf-8") as fh:
+            self.assertEqual(fh.read().strip(), spec_version.SPEC_VERSION)
+        for art in ("decisions", "risks", "tasks"):
+            self.assertTrue(os.path.isfile(os.path.join(feature, art, "INDEX.md")))
+        self.assertFalse(os.path.exists(os.path.join(feature, "CONVENTIONS-SPEC.md")))
+
+    def test_idempotent_and_never_clobbers(self):
+        tmp = tempfile.mkdtemp()
+        docs = os.path.join(tmp, "docs")
+        write(f"{docs}/decisions/INDEX.md", "D-001 | accepted | Keep me\n")
+        write(f"{docs}/CONVENTIONS-SPEC.md", "locally edited\n")
+        run("bootstrap.py", docs, "decisions")
+        rc, out, _ = run("bootstrap.py", docs, "decisions")
+        self.assertEqual(rc, 0)
+        self.assertIn("already set up", out)
+        with open(f"{docs}/decisions/INDEX.md", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "D-001 | accepted | Keep me\n")
+        with open(f"{docs}/CONVENTIONS-SPEC.md", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "locally edited\n")
+
+    def test_unknown_artifact_is_usage_error(self):
+        rc, _, err = run("bootstrap.py", tempfile.mkdtemp(), "widgets")
+        self.assertEqual(rc, 2)
+        self.assertIn("unknown artifact", err)
+
+
+class TestSettle(unittest.TestCase):
+    """Settled decisions: accepted, implemented with verified Evidence, no
+    open risk, and covered by a retrospective → out of the working set
+    (decisions/archive/, Status still accepted); reversible on drift."""
+
+    def _scope(self, boundary="2025-03-01", risk_disp=None):
+        root = tempfile.mkdtemp()
+        write(os.path.join(root, "src/auth/refresh.ts"),
+              "export function rotateRefreshToken() { return 1; }\n")
+        docs = os.path.join(root, "docs")
+        write(f"{docs}/decisions/D-001.md", """
+            ## D-001: Rotate refresh tokens
+            - **Status**: accepted
+            - **Date**: 2025-01-01
+            - **Context**: x
+            - **Decision**: y
+            - **Rationale**: z
+        """)
+        write(f"{docs}/tasks/archive/T-001.md", """
+            ## T-001: rotate
+            - **Status**: done
+            - **Size**: M
+            - **Implements**: D-001
+            - **Acceptance**: x.
+            - **Evidence**:
+              - `symbol:src/auth/refresh.ts:rotateRefreshToken`
+            - **Date done**: 2025-02-01
+        """)
+        if boundary:
+            write(f"{docs}/retrospectives/{boundary}.md", f"""
+                ## Retrospective: {boundary}
+                - **Cycle**: Q1
+                - **Boundary-end**: {boundary}
+                - **Date**: {boundary}
+            """)
+        if risk_disp:
+            write(f"{docs}/risks/R-001.md", f"""
+                ## R-001: Token replay
+                - **Severity**: high
+                - **Likelihood**: medium
+                - **Disposition**: {risk_disp}
+                - **Date**: 2025-01-02
+                - **Description**: x.
+                - **Disposition rationale**: y.
+                - **Action**: Guard it. Tracked as T-001.
+                - **Related decisions**: D-001
+            """)
+        run("reindex.py", docs)
+        return root, docs
+
+    def _cycle(self, root, docs, *extra):
+        return run("archive_cycle.py", docs, "--root", root, *extra)
+
+    def test_qualifying_decision_settles_and_stays_accepted(self):
+        root, docs = self._scope()
+        rc, out, _ = self._cycle(root, docs)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("SETTLE  decisions/D-001", out)
+        self.assertTrue(os.path.exists(f"{docs}/decisions/archive/D-001.md"))
+        with open(f"{docs}/decisions/archive/INDEX.md", encoding="utf-8") as fh:
+            self.assertIn("D-001 | accepted | Rotate refresh tokens", fh.read())
+        with open(f"{docs}/decisions/INDEX.md", encoding="utf-8") as fh:
+            self.assertNotIn("D-001", fh.read())
+        # reconcile summarizes it instead of listing it; audit stays clean;
+        # compaction never touches it
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("1 settled", out)
+        self.assertIn("== SETTLED (still verified; not listed) ==", out)
+        self.assertNotIn("D-001: implemented", out)
+        rc, out, _ = run("audit.py", docs)
+        self.assertEqual(rc, 0, out)
+        rc, out, _ = run("compact-select.py", docs)
+        self.assertNotIn("D-001", out)
+        # idempotent: a second run moves nothing
+        rc, out, _ = self._cycle(root, docs)
+        self.assertIn("no records eligible to move", out)
+
+    def test_waits_for_retrospective_boundary(self):
+        root, docs = self._scope(boundary="2025-01-15")  # before Date done
+        rc, out, _ = self._cycle(root, docs, "--dry-run")
+        self.assertIn("skip  D-001  (settle awaiting retrospective boundary)", out)
+        root, docs = self._scope(boundary=None)
+        rc, out, _ = self._cycle(root, docs, "--dry-run")
+        self.assertNotIn("SETTLE", out)
+
+    def test_open_risk_blocks_settling_but_accept_does_not(self):
+        root, docs = self._scope(risk_disp="mitigate")
+        rc, out, _ = self._cycle(root, docs, "--dry-run")
+        self.assertNotIn("SETTLE", out)
+        root, docs = self._scope(risk_disp="accept")
+        rc, out, _ = self._cycle(root, docs, "--dry-run")
+        self.assertIn("SETTLE  decisions/D-001", out)
+
+    def test_drift_unsettles(self):
+        root, docs = self._scope()
+        self._cycle(root, docs)
+        self.assertTrue(os.path.exists(f"{docs}/decisions/archive/D-001.md"))
+        os.remove(os.path.join(root, "src/auth/refresh.ts"))  # code ripped out
+        rc, out, _ = run("reconcile.py", docs, "--root", root)
+        self.assertEqual(rc, 1)  # drift
+        self.assertIn("SETTLED DECISION REOPENED: D-001", out)
+        rc, out, _ = self._cycle(root, docs)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("UNSETTLE  decisions/D-001", out)
+        self.assertTrue(os.path.exists(f"{docs}/decisions/D-001.md"))
+        with open(f"{docs}/decisions/INDEX.md", encoding="utf-8") as fh:
+            self.assertIn("D-001 | accepted", fh.read())
+
+    def test_new_implementing_task_unsettles(self):
+        root, docs = self._scope()
+        self._cycle(root, docs)
+        write(f"{docs}/tasks/T-002.md", """
+            ## T-002: extend rotation to service tokens
+            - **Status**: todo
+            - **Size**: S
+            - **Implements**: D-001
+            - **Acceptance**: x.
+        """)
+        run("reindex.py", docs, "tasks")
+        rc, out, _ = self._cycle(root, docs)
+        self.assertIn("UNSETTLE  decisions/D-001  (no longer settled: in_progress)", out)
+
+
+class TestWaves(unittest.TestCase):
+    """Parallel-wave selection: dependency gating, conflict splitting by
+    shared decision or overlapping footprint, unscoped tasks alone, --max."""
+
+    def _task(self, docs, tid, implements, evidence="", status="todo",
+              depends="", mitigates=""):
+        extra = ""
+        if depends:
+            extra += f"\n- **Depends on**: {depends}"
+        if mitigates:
+            extra += f"\n- **Mitigates**: {mitigates}"
+        if evidence:
+            extra += f"\n- **Evidence**: {evidence}"
+        write(f"{docs}/tasks/{tid}.md", f"""
+## {tid}: task {tid}
+- **Status**: {status}
+- **Size**: S
+- **Implements**: {implements}{extra}
+- **Acceptance**: x.
+""")
+
+    def _docs(self):
+        return os.path.join(tempfile.mkdtemp(), "docs")
+
+    def _wave(self, out):
+        block = out.split("WAVE (", 1)[1].split("\n\n", 1)[0]
+        return re.findall(r"^  (T-\d+)", block, re.MULTILINE)
+
+    def test_disjoint_tasks_share_a_wave(self):
+        docs = self._docs()
+        self._task(docs, "T-001", "D-001", "`grep:login in src/auth/`")
+        self._task(docs, "T-002", "D-002", "`file:src/billing/invoice.ts`")
+        self._task(docs, "T-003", "D-003", "`symbol:cli/main.js:run`")
+        rc, out, _ = run("waves.py", docs)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._wave(out), ["T-001", "T-002", "T-003"])
+
+    def test_overlapping_footprint_and_shared_decision_split(self):
+        docs = self._docs()
+        self._task(docs, "T-001", "D-001", "`grep:login in src/auth/`")
+        self._task(docs, "T-002", "D-002", "`file:src/auth/session.ts`")
+        self._task(docs, "T-003", "D-001", "`file:docs/guide.md`")
+        rc, out, _ = run("waves.py", docs)
+        self.assertEqual(self._wave(out), ["T-001"])
+        self.assertIn("T-002  conflicts with T-001: overlapping footprint src/auth/session.ts", out)
+        self.assertIn("T-003  conflicts with T-001: both implement D-001", out)
+
+    def test_whole_tree_grep_conflicts_with_everything(self):
+        docs = self._docs()
+        self._task(docs, "T-001", "D-001", "`grep:featureFlag`")
+        self._task(docs, "T-002", "D-002", "`file:src/a.ts`")
+        rc, out, _ = run("waves.py", docs)
+        self.assertEqual(self._wave(out), ["T-001"])
+        self.assertIn("(whole tree)", out)
+
+    def test_dependencies_gate_eligibility(self):
+        docs = self._docs()
+        self._task(docs, "T-001", "D-001", "`file:src/a.ts`")
+        self._task(docs, "T-002", "D-002", "`file:src/b.ts`", depends="T-001")
+        self._task(docs, "T-003", "D-003", "`file:src/c.ts`", status="done")
+        self._task(docs, "T-004", "D-004", "`file:src/d.ts`", depends="T-003")
+        rc, out, _ = run("waves.py", docs)
+        self.assertEqual(self._wave(out), ["T-001", "T-004"])
+        self.assertIn("T-002  waiting on T-001:todo", out)
+
+    def test_unscoped_runs_alone_only_when_nothing_scoped_is_eligible(self):
+        docs = self._docs()
+        self._task(docs, "T-001", "D-001")  # no anchors
+        self._task(docs, "T-002", "D-002", "`file:src/b.ts`")
+        rc, out, _ = run("waves.py", docs)
+        self.assertEqual(self._wave(out), ["T-002"])
+        self.assertIn("T-001  unscoped", out)
+        docs = self._docs()
+        self._task(docs, "T-001", "D-001")
+        self._task(docs, "T-002", "D-002")
+        rc, out, _ = run("waves.py", docs)
+        self.assertEqual(self._wave(out), ["T-001"])
+
+    def test_max_caps_and_priority_orders_the_wave(self):
+        docs = self._docs()
+        write(f"{docs}/risks/R-001.md", """
+            ## R-001: Breach
+            - **Severity**: critical
+            - **Likelihood**: high
+            - **Disposition**: mitigate
+            - **Description**: x.
+        """)
+        for n in range(1, 8):
+            self._task(docs, f"T-00{n}", f"D-00{n}", f"`file:src/m{n}.ts`")
+        self._task(docs, "T-009", "D-009", "`file:src/m9.ts`", mitigates="R-001")
+        self._task(docs, "T-010", "D-010", "`file:src/m10.ts`", status="in_progress")
+        rc, out, _ = run("waves.py", docs)
+        self.assertEqual(self._wave(out),
+                         ["T-010", "T-009", "T-001", "T-002", "T-003"])
+        self.assertIn("wave is full (--max 5)", out)
+        rc, out, _ = run("waves.py", docs, "--max", "2")
+        self.assertEqual(self._wave(out), ["T-010", "T-009"])
+
+    def test_only_restricts_and_nothing_eligible_exits_1(self):
+        docs = self._docs()
+        self._task(docs, "T-001", "D-001", "`file:src/a.ts`")
+        self._task(docs, "T-002", "D-002", "`file:src/b.ts`")
+        rc, out, _ = run("waves.py", docs, "--only", "T-002")
+        self.assertEqual(self._wave(out), ["T-002"])
+        self._task(docs, "T-001", "D-001", "`file:src/a.ts`", status="done")
+        self._task(docs, "T-002", "D-002", "`file:src/b.ts`", status="done")
+        rc, out, _ = run("waves.py", docs)
+        self.assertEqual(rc, 1)
+        rc, _, err = run("waves.py", docs, "--max", "0")
+        self.assertEqual(rc, 2)
 
 
 if __name__ == "__main__":
