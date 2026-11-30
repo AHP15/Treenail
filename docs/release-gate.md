@@ -65,6 +65,33 @@ enforced on every push by CI's "old-name token gate" step:
    tarball smoke above then proves the packed artifact installs under
    that name.
 
+## Publishing (GitHub Actions)
+
+Releases run from the Actions tab in two manual steps, because `main`
+only accepts changes through pull requests:
+
+1. **Prepare release** (`release-prepare.yml`): enter `patch`, `minor`,
+   `major`, or an exact `X.Y.Z`. It bumps `cli/package.json`, rebuilds
+   `dist/` with the new version stamp, and opens a `Release vX.Y.Z` PR.
+   If Actions isn't allowed to create PRs, it pushes the branch and the
+   run summary links to open the PR by hand.
+2. Merge that PR, then run **Release** (`release.yml`) on `main`. It runs
+   the full CI matrix and the clean-environment tarball smoke above,
+   publishes `treenail@X.Y.Z` to npm with provenance, and creates the
+   `vX.Y.Z` tag and GitHub release. Re-running is safe: a version already
+   on npm is skipped and only a missing GitHub release is created.
+
+The per-agent checks above stay manual; run them against the release
+candidate before step 2 when the build changed.
+
+One-time setup:
+- npm auth: on npmjs.com, add a trusted publisher for the `treenail`
+  package (GitHub Actions, repository `AHP15/Treenail`, workflow
+  `release.yml`). Or add a granular `NPM_TOKEN` repository secret with
+  publish access.
+- Optional: Settings > Actions > General > "Allow GitHub Actions to create
+  and approve pull requests", so step 1 opens the PR itself.
+
 ## Recorded passes
 
 - 2026-07-04 — **T-028 three-agent pass on RC treenail-0.0.1**: real-channel
